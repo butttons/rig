@@ -8,6 +8,8 @@ import (
 func TestValidateConfigErrors(t *testing.T) {
 	cfg := &Config{
 		Concurrency: 999,
+		Driver:      "appium",
+		Mote:        &MoteConfig{Platform: "windows"},
 		PgProxy: &PgProxyConfig{
 			Enabled:      true,
 			ReadCacheTTL: "not-a-duration",
@@ -17,8 +19,8 @@ func TestValidateConfigErrors(t *testing.T) {
 		},
 	}
 	errs := ValidateConfig("rig.jsonc", cfg)
-	if len(errs) < 4 {
-		t.Fatalf("expected >=4 errors, got %d: %v", len(errs), errs)
+	if len(errs) < 6 {
+		t.Fatalf("expected >=6 errors, got %d: %v", len(errs), errs)
 	}
 	joined := ""
 	for _, e := range errs {
@@ -27,7 +29,7 @@ func TestValidateConfigErrors(t *testing.T) {
 			t.Errorf("expected runnable hint on error: %v", e)
 		}
 	}
-	for _, want := range []string{"/concurrency", "/pg_proxy/read_cache_ttl", "/pg_proxy/upstream", "/surfaces/api/kind", "/surfaces/api/base_url"} {
+	for _, want := range []string{"/concurrency", "/driver", "/mote/platform", "/pg_proxy/read_cache_ttl", "/pg_proxy/upstream", "/surfaces/api/kind", "/surfaces/api/base_url"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("expected pointer %s in errors:\n%s", want, joined)
 		}

@@ -32,6 +32,9 @@ func TestCLISubcommands(t *testing.T) {
 	if code := runCLI([]string{"guide", "packs"}); code != 0 {
 		t.Fatalf("guide packs exited %d", code)
 	}
+	if code := runCLI([]string{"guide", "mote"}); code != 0 {
+		t.Fatalf("guide mote exited %d", code)
+	}
 	if code := runCLI([]string{"schema", "pack"}); code != 0 {
 		t.Fatalf("schema pack exited %d", code)
 	}

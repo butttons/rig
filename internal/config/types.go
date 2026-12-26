@@ -18,10 +18,27 @@ type Config struct {
 	Version     string                   `json:"version,omitempty"`
 	FlowsDir    string                   `json:"flows_dir,omitempty"`
 	Concurrency int                      `json:"concurrency,omitempty"`
+	Driver      string                   `json:"driver,omitempty"` // "", "cdp" (default), or "mote"
+	Mote        *MoteConfig              `json:"mote,omitempty"`
 	PgProxy     *PgProxyConfig           `json:"pg_proxy,omitempty"`
 	Sim         *SimConfig               `json:"sim,omitempty"`
 	Surfaces    map[string]SurfaceConfig `json:"surfaces,omitempty"`
 	Actors      map[string]ActorConfig   `json:"actors,omitempty"`
+}
+
+// MoteConfig configures the optional mote mobile simulator driver (driver: "mote").
+type MoteConfig struct {
+	Bin         string `json:"bin,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	Platform    string `json:"platform,omitempty"` // "ios" or "android"
+	Device      string `json:"device,omitempty"`
+	Runtime     string `json:"runtime,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Idle        string `json:"idle,omitempty"`
+	App         string `json:"app,omitempty"`
+	AutoDismiss bool   `json:"auto_dismiss_alerts,omitempty"`
+	Record      bool   `json:"record,omitempty"`
 }
 
 // PgProxyConfig configures the wire-level Postgres caching proxy.

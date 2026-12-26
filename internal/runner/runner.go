@@ -18,6 +18,7 @@ import (
 	"github.com/butttons/rig/internal/cdp"
 	"github.com/butttons/rig/internal/config"
 	"github.com/butttons/rig/internal/driver"
+	"github.com/butttons/rig/internal/mote"
 	"github.com/butttons/rig/internal/sim"
 	"github.com/butttons/rig/internal/visual"
 )
@@ -29,6 +30,7 @@ type Options struct {
 	Sim         *sim.Engine   // optional in-process simulator (cloned per worker for <1ms isolation)
 	SimBaseURL  string        // optional external running simulator URL (routes sim.* via /_sim/* HTTP)
 	Browser     *cdp.Browser  // optional pre-launched Chromium instance (auto-launched if nil and any flow uses cdp.*)
+	Mote        *mote.Options // optional mote driver options override (used when cfg.Driver == "mote")
 	Visual      *visual.Store // optional visual diff store (defaults to rig/baselines & .rig/out)
 	FlowFilter  string
 	ActorFilter string
@@ -102,18 +104,21 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return &Report{DurationMS: time.Since(start).Milliseconds()}, nil
 	}
 
-	needsCDP := false
+	needsUI := false
 	for _, it := range items {
 		for _, st := range it.flow.Steps {
 			if strings.HasPrefix(st.Kind, "cdp.") {
-				needsCDP = true
+				needsUI = true
 				break
 			}
 		}
-		if needsCDP {
+		if needsUI {
 			break
 		}
 	}
+
+	useMote := cfg.Driver == "mote"
+	needsCDP := needsUI && !useMote
 
 	browser := opts.Browser
 	var browserLaunchErr error
@@ -127,8 +132,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 
+	var moteOpts *mote.Options
+	if useMote {
+		mo := moteOptsFromConfig(cfg.Mote)
+		if opts.Mote != nil {
+			mo = *opts.Mote
+		}
+		moteOpts = &mo
+	}
+
 	visStore := opts.Visual
-	if visStore == nil && needsCDP {
+	if visStore == nil && needsUI {
 		visStore = visual.NewStore("", "")
 	}
 
@@ -171,7 +185,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				if localSim != nil && baseSnap != "" {
 					_ = localSim.Restore(baseSnap)
 				}
-				results[idx] = runOne(ctx, workerCfg, client, localSim, opts.SimBaseURL, browser, browserLaunchErr, visStore, items[idx])
+				results[idx] = runOne(ctx, workerCfg, client, localSim, opts.SimBaseURL, browser, browserLaunchErr, moteOpts, visStore, items[idx])
 			}
 		}()
 	}
@@ -247,7 +261,7 @@ func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilt
 	return items
 }
 
-func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, visStore *visual.Store, item workItem) CaseResult {
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, item workItem) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		FlowID: item.flow.ID,
@@ -272,29 +286,41 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		}
 		res.StepsRun = i + 1
 		if strings.HasPrefix(step.Kind, "cdp.") && ui == nil {
-			if browserLaunchErr != nil {
-				res.Passed = false
-				res.FailedAt = stepLabel
-				res.RootCause = browserLaunchErr.Error()
-				res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
-				break
+			if moteOpts != nil {
+				md, err := mote.New(*moteOpts)
+				if err != nil {
+					res.Passed = false
+					res.FailedAt = stepLabel
+					res.RootCause = err.Error()
+					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
+					break
+				}
+				ui = md
+			} else {
+				if browserLaunchErr != nil {
+					res.Passed = false
+					res.FailedAt = stepLabel
+					res.RootCause = browserLaunchErr.Error()
+					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
+					break
+				}
+				if browser == nil {
+					res.Passed = false
+					res.FailedAt = stepLabel
+					res.RootCause = "no CDP browser available"
+					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
+					break
+				}
+				pg, err := browser.NewPage(ctx)
+				if err != nil {
+					res.Passed = false
+					res.FailedAt = stepLabel
+					res.RootCause = err.Error()
+					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
+					break
+				}
+				ui = pg
 			}
-			if browser == nil {
-				res.Passed = false
-				res.FailedAt = stepLabel
-				res.RootCause = "no CDP browser available"
-				res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
-				break
-			}
-			pg, err := browser.NewPage(ctx)
-			if err != nil {
-				res.Passed = false
-				res.FailedAt = stepLabel
-				res.RootCause = err.Error()
-				res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
-				break
-			}
-			ui = pg
 		}
 		if err := execStep(ctx, cfg, client, localSim, simBaseURL, ui, visStore, item.flow.ID, item.actorName, item.actor, step); err != nil {
 			res.Passed = false
@@ -901,4 +927,23 @@ func annotateConnRefused(surface string, err error) error {
 		return fmt.Errorf("%w (hint: surface %q is unreachable — start local services or run `rig up`)", err, surface)
 	}
 	return err
+}
+
+func moteOptsFromConfig(mc *config.MoteConfig) mote.Options {
+	if mc == nil {
+		return mote.Options{}
+	}
+	return mote.Options{
+		Bin:         mc.Bin,
+		SessionID:   mc.SessionID,
+		Platform:    mc.Platform,
+		Device:      mc.Device,
+		Runtime:     mc.Runtime,
+		Host:        mc.Host,
+		Name:        mc.Name,
+		Idle:        mc.Idle,
+		App:         mc.App,
+		AutoDismiss: mc.AutoDismiss,
+		Record:      mc.Record,
+	}
 }

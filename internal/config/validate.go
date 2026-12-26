@@ -53,6 +53,22 @@ func ValidateConfig(file string, cfg *Config) []ValidationError {
 			Hint:    `set "concurrency": 8 in rig.jsonc`,
 		})
 	}
+	if cfg.Driver != "" && cfg.Driver != "cdp" && cfg.Driver != "mote" {
+		errs = append(errs, ValidationError{
+			File:    file,
+			Pointer: "/driver",
+			Message: fmt.Sprintf("invalid driver %q (expected cdp or mote)", cfg.Driver),
+			Hint:    `set "driver": "cdp" or "driver": "mote" in rig.jsonc`,
+		})
+	}
+	if cfg.Mote != nil && cfg.Mote.Platform != "" && cfg.Mote.Platform != "ios" && cfg.Mote.Platform != "android" {
+		errs = append(errs, ValidationError{
+			File:    file,
+			Pointer: "/mote/platform",
+			Message: fmt.Sprintf("invalid mote platform %q (expected ios or android)", cfg.Mote.Platform),
+			Hint:    `set "platform": "ios" or "platform": "android" under "mote" in rig.jsonc`,
+		})
+	}
 	if cfg.PgProxy != nil {
 		if cfg.PgProxy.ReadCacheTTL != "" {
 			d, err := time.ParseDuration(cfg.PgProxy.ReadCacheTTL)

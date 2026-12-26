@@ -19,6 +19,7 @@ import (
 	"github.com/butttons/rig/internal/cdp"
 	"github.com/butttons/rig/internal/config"
 	"github.com/butttons/rig/internal/guide"
+	"github.com/butttons/rig/internal/mote"
 	"github.com/butttons/rig/internal/pgproxy"
 	"github.com/butttons/rig/internal/runner"
 	"github.com/butttons/rig/internal/sim"
@@ -27,7 +28,7 @@ import (
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.2.0-phase2"
+const version = "0.3.0"
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))
@@ -295,6 +296,28 @@ func cmdDoctor(args []string) int {
 		checks = append(checks, check{Name: "chrome", Status: "ok", Detail: chromeBin})
 	} else {
 		checks = append(checks, check{Name: "chrome", Status: "warn", Detail: err.Error()})
+	}
+
+	// Optional mote mobile simulator driver check (required only when driver == "mote").
+	moteConfigured := cfg.Driver == "mote"
+	if cfg.Mote != nil && strings.TrimSpace(cfg.Mote.Bin) != "" {
+		if info, err := os.Stat(cfg.Mote.Bin); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
+			checks = append(checks, check{Name: "mote", Status: "ok", Detail: cfg.Mote.Bin})
+		} else {
+			if moteConfigured {
+				allOK = false
+				checks = append(checks, check{Name: "mote", Status: "fail", Detail: fmt.Sprintf("configured mote.bin %q is not executable", cfg.Mote.Bin)})
+			} else {
+				checks = append(checks, check{Name: "mote", Status: "info", Detail: fmt.Sprintf("configured mote.bin %q is not executable (optional)", cfg.Mote.Bin)})
+			}
+		}
+	} else if moteBin, err := mote.DiscoverMote(); err == nil {
+		checks = append(checks, check{Name: "mote", Status: "ok", Detail: moteBin})
+	} else if moteConfigured {
+		allOK = false
+		checks = append(checks, check{Name: "mote", Status: "fail", Detail: err.Error()})
+	} else {
+		checks = append(checks, check{Name: "mote", Status: "info", Detail: "not installed (optional; needed only for driver: \"mote\")"})
 	}
 
 	if *asJSON {

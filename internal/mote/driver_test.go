@@ -1,0 +1,254 @@
+package mote
+
+import (
+	"bytes"
+	"context"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/butttons/rig/internal/driver"
+)
+
+func writeFakeMote(t *testing.T, logPath, pngPath, snapshotJSON string) string {
+	t.Helper()
+	binPath := filepath.Join(t.TempDir(), "fake-mote")
+	snapFile := filepath.Join(t.TempDir(), "snapshot.json")
+	if err := os.WriteFile(snapFile, []byte(snapshotJSON), 0644); err != nil {
+		t.Fatalf("write snapshot file: %v", err)
+	}
+	script := `#!/bin/sh
+echo "$*" >> "` + logPath + `"
+cmd="$1"
+shift
+case "$cmd" in
+  lease)
+    echo '{"sessionId":"sess_test_123"}'
+    ;;
+  open|tap|fill|stop)
+    echo '{"ok":true}'
+    ;;
+  snapshot)
+    cat "` + snapFile + `"
+    ;;
+  screenshot)
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--out" ] || [ "$1" = "-o" ]; then
+        out="$2"
+        shift 2
+      else
+        shift
+      fi
+    done
+    if [ -z "$out" ]; then
+      echo "missing --out" >&2
+      exit 1
+    fi
+    cp "` + pngPath + `" "$out"
+    echo '{"ok":true}'
+    ;;
+  *)
+    echo "unexpected command: $cmd" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
+		t.Fatalf("write fake mote: %v", err)
+	}
+	return binPath
+}
+
+func makeTestPNG(t *testing.T) (string, []byte) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			img.Set(x, y, color.RGBA{R: 12, G: 120, B: 220, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	p := filepath.Join(t.TempDir(), "sample.png")
+	if err := os.WriteFile(p, buf.Bytes(), 0644); err != nil {
+		t.Fatalf("write sample png: %v", err)
+	}
+	return p, buf.Bytes()
+}
+
+func TestDiscoverMoteEnv(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "mote")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RIG_MOTE_BIN", fake)
+	got, err := DiscoverMote()
+	if err != nil || got != fake {
+		t.Fatalf("DiscoverMote() = (%q, %v), want (%q, nil)", got, err, fake)
+	}
+
+	nonExec := filepath.Join(dir, "not-exec")
+	if err := os.WriteFile(nonExec, []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RIG_MOTE_BIN", nonExec)
+	if _, err := DiscoverMote(); err == nil {
+		t.Fatalf("expected error for non-executable RIG_MOTE_BIN")
+	}
+}
+
+func TestDriverLifecycleAndActions(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "mote.log")
+	pngPath, wantPNG := makeTestPNG(t)
+	snap := `{"elements":[
+		{"ref":"@e1","role":"AXStaticText","label":"Welcome Back","text":"Welcome Back","id":"welcome-title"},
+		{"ref":"@e2","role":"AXTextField","label":"Email","id":"email-input","value":""},
+		{"ref":"@e3","role":"AXButton","label":"Continue","id":"continue-btn"}
+	]}`
+	bin := writeFakeMote(t, logPath, pngPath, snap)
+
+	d, err := New(Options{
+		Bin:         bin,
+		Platform:    "ios",
+		Device:      "iPhone 16",
+		Name:        "rig-test",
+		AutoDismiss: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx := context.Background()
+	res, err := d.Visit(ctx, "myapp://home", driver.VisitOptions{})
+	if err != nil {
+		t.Fatalf("Visit: %v", err)
+	}
+	if res.URL != "myapp://home" || len(res.Failures) != 0 {
+		t.Fatalf("unexpected VisitResult: %+v", res)
+	}
+	if d.SessionID() != "sess_test_123" {
+		t.Fatalf("SessionID() = %q, want sess_test_123", d.SessionID())
+	}
+
+	if err := d.Fill(ctx, "email-input", "user@example.com"); err != nil {
+		t.Fatalf("Fill: %v", err)
+	}
+	if err := d.Click(ctx, "Continue"); err != nil {
+		t.Fatalf("Click: %v", err)
+	}
+
+	for _, sel := range []string{"Welcome Back", "@e1", "id=email-input", "label=Continue", "role=AXButton"} {
+		if err := d.AssertVisible(ctx, sel); err != nil {
+			t.Errorf("AssertVisible(%q): %v", sel, err)
+		}
+	}
+	if err := d.AssertVisible(ctx, "Definitely Not Here"); err == nil {
+		t.Errorf("expected AssertVisible to fail for missing text")
+	}
+
+	shot, err := d.Screenshot(ctx, driver.ScreenshotOptions{})
+	if err != nil {
+		t.Fatalf("Screenshot: %v", err)
+	}
+	if !bytes.Equal(shot, wantPNG) {
+		t.Fatalf("Screenshot bytes mismatch: got %d bytes, want %d", len(shot), len(wantPNG))
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Second Close is idempotent.
+	if err := d.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	logStr := string(logBytes)
+	for _, want := range []string{
+		"lease --platform ios --device iPhone 16 --name rig-test --no-record --auto-dismiss-alerts --json",
+		"open sess_test_123 myapp://home --auto-dismiss-alerts --json",
+		"fill sess_test_123 email-input user@example.com --settle --json",
+		"tap sess_test_123 Continue --settle --json",
+		"screenshot sess_test_123 --out ",
+		"stop sess_test_123 --json",
+	} {
+		if !strings.Contains(logStr, want) {
+			t.Errorf("expected command %q in log:\n%s", want, logStr)
+		}
+	}
+	if count := strings.Count(logStr, "stop sess_test_123"); count != 1 {
+		t.Errorf("expected exactly 1 stop call, got %d", count)
+	}
+}
+
+func TestDriverExistingSessionDoesNotLeaseOrStop(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "mote.log")
+	pngPath, _ := makeTestPNG(t)
+	bin := writeFakeMote(t, logPath, pngPath, `{"elements":[{"ref":"@e1","text":"Ready"}]}`)
+
+	d, err := New(Options{
+		Bin:       bin,
+		SessionID: "sess_existing",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := d.AssertVisible(context.Background(), "Ready"); err != nil {
+		t.Fatalf("AssertVisible: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	logBytes, _ := os.ReadFile(logPath)
+	logStr := string(logBytes)
+	if strings.Contains(logStr, "lease ") || strings.Contains(logStr, "stop ") {
+		t.Fatalf("existing session should not lease or stop, got log:\n%s", logStr)
+	}
+}
+
+func TestDriverInvariants(t *testing.T) {
+	pngPath, _ := makeTestPNG(t)
+
+	t.Run("empty screen", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "mote.log")
+		bin := writeFakeMote(t, logPath, pngPath, `{"elements":[]}`)
+		d, err := New(Options{Bin: bin, SessionID: "s1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failures, err := d.CheckInvariants(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(failures) != 1 || failures[0].Rule != "non-empty-screen" {
+			t.Fatalf("expected non-empty-screen failure, got %+v", failures)
+		}
+	})
+
+	t.Run("error banner", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "mote.log")
+		bin := writeFakeMote(t, logPath, pngPath, `{"elements":[{"ref":"@e1","text":"Something went wrong. Please retry."}]}`)
+		d, err := New(Options{Bin: bin, SessionID: "s1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failures, err := d.CheckInvariants(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(failures) != 1 || failures[0].Rule != "no-error-banner" {
+			t.Fatalf("expected no-error-banner failure, got %+v", failures)
+		}
+	})
+}

@@ -25,7 +25,7 @@ Quick Start:
   rig bless [filter]                                # promote .rig/out/actual -> rig/baselines
 
 Topics:
-  rig guide overview | packs | flows | cdp | pg-proxy | sim
+  rig guide overview | packs | flows | cdp | mote | pg-proxy | sim
   rig schema config  | pack  | flow`,
 
 	"packs": `# rig packs — Pure-JSONC Declarative API Simulators
@@ -154,6 +154,40 @@ Next:
   rig doctor
   rig diff --open
   rig bless`,
+
+	"mote": `# rig mote — Mobile Simulator Driver (iOS & Android)
+
+Engine:
+  - Optional UIDriver plugin enabled via "driver": "mote" in rig.jsonc
+  - Shells out cleanly to the mote binary (override with RIG_MOTE_BIN=/path/to/mote)
+  - Reuses the exact same rig flows (cdp.*) and visual diff filmstrip (.rig/out/diff.html)
+
+UIDriver Mapping:
+  - Visit(url)         -> mote open <session> <url> --json
+  - Click(selector)    -> mote tap <session> <selector> --settle --json
+  - Fill(sel, value)   -> mote fill <session> <selector> <value> --settle --json
+  - AssertVisible(txt) -> mote snapshot <session> --full --json (matches text/label/id/ref)
+  - CheckInvariants()  -> non-empty-screen & no-error-banner checks on snapshot
+  - Screenshot()       -> mote screenshot <session> --out <tmp.png> --json
+  - Close()            -> mote stop <session> --json (only if leased by rig)
+
+rig.jsonc snippet:
+  {
+    "driver": "mote",
+    "mote": {
+      "platform": "ios",
+      "device": "iPhone 16",
+      "auto_dismiss_alerts": true
+    }
+  }
+
+Environment:
+  RIG_MOTE_BIN   Path to mote executable (default: mote on PATH)
+
+Next:
+  rig doctor
+  rig validate
+  rig diff --open`,
 }
 
 // Get returns the embedded guide text for a topic (defaults to "overview").
