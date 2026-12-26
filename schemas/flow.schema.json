@@ -46,7 +46,17 @@
               "cdp.fill",
               "cdp.expect_visible",
               "cdp.check_invariants",
-              "cdp.screenshot"
+              "cdp.screenshot",
+              "cdp.press_key",
+              "cdp.upload_file",
+              "cdp.emulate_media",
+              "cdp.hover",
+              "cdp.select_option",
+              "cdp.wait_for",
+              "cdp.assert_text",
+              "cdp.assert_url",
+              "cdp.eval",
+              "cdp.set_storage"
             ]
           },
           "pack": { "type": "string" },
@@ -69,6 +79,41 @@
           "url": { "type": "string" },
           "selector": { "type": "string" },
           "value": { "type": "string" },
+          "key": { "type": "string" },
+          "modifiers": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["Meta", "Control", "Shift", "Alt"] }
+          },
+          "files": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "reduced_motion": { "type": "string", "enum": ["reduce", "no-preference"] },
+          "media": { "type": "string", "enum": ["screen", "print"] },
+          "text": { "type": "string" },
+          "timeout_ms": { "type": "integer", "minimum": 0 },
+          "contains": { "type": "string" },
+          "equals": { "type": "string" },
+          "script": { "type": "string" },
+          "local_storage": { "type": "object", "additionalProperties": { "type": "string" } },
+          "session_storage": { "type": "object", "additionalProperties": { "type": "string" } },
+          "cookies": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "value"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "value": { "type": "string" },
+                "url": { "type": "string" },
+                "domain": { "type": "string" },
+                "path": { "type": "string" },
+                "http_only": { "type": "boolean" },
+                "secure": { "type": "boolean" }
+              }
+            }
+          },
           "viewport": {
             "type": "object",
             "required": ["width", "height"],
@@ -80,7 +125,7 @@
               "mobile": { "type": "boolean" }
             }
           },
-          "color_scheme": { "type": "string", "enum": ["light", "dark"] },
+          "color_scheme": { "type": "string", "enum": ["light", "dark", "no-preference"] },
           "allow_external": { "type": "boolean" },
           "state": { "type": "string" },
           "full_page": { "type": "boolean" },

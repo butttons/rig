@@ -6,15 +6,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/butttons/rig/internal/driver"
 )
 
-// Compile-time check that *Page implements driver.UIDriver.
-var _ driver.UIDriver = (*Page)(nil)
+// Compile-time checks that *Page implements driver.UIDriver and driver.BrowserDriver.
+var (
+	_ driver.UIDriver      = (*Page)(nil)
+	_ driver.BrowserDriver = (*Page)(nil)
+)
 
 // Page represents a single isolated incognito BrowserContext tab.
 type Page struct {
@@ -486,7 +493,10 @@ func (p *Page) evalJSON(ctx context.Context, expr string, out any) error {
 			Value json.RawMessage `json:"value"`
 		} `json:"result"`
 		ExceptionDetails *struct {
-			Text string `json:"text"`
+			Text      string `json:"text"`
+			Exception struct {
+				Description string `json:"description"`
+			} `json:"exception"`
 		} `json:"exceptionDetails"`
 	}
 	if err := p.browser.send(ctx, p.sessionID, "Runtime.evaluate", map[string]any{
@@ -497,10 +507,508 @@ func (p *Page) evalJSON(ctx context.Context, expr string, out any) error {
 		return err
 	}
 	if res.ExceptionDetails != nil {
-		return fmt.Errorf("js evaluation error: %s", res.ExceptionDetails.Text)
+		msg := strings.TrimSpace(res.ExceptionDetails.Exception.Description)
+		if msg == "" {
+			msg = strings.TrimSpace(res.ExceptionDetails.Text)
+		}
+		return fmt.Errorf("js evaluation error: %s", msg)
 	}
 	if out != nil && len(res.Result.Value) > 0 {
 		return json.Unmarshal(res.Result.Value, out)
+	}
+	return nil
+}
+
+// PressKey optionally focuses selector and dispatches rawKeyDown + keyUp via Input.dispatchKeyEvent.
+func (p *Page) PressKey(ctx context.Context, selector, key string, modifiers []string) error {
+	if key == "" {
+		return fmt.Errorf("press_key: key is required")
+	}
+	modMask, err := keyModifiersMask(modifiers)
+	if err != nil {
+		return fmt.Errorf("press_key: %w", err)
+	}
+	code, keyCode, text, err := keyDescriptor(key, modMask)
+	if err != nil {
+		return fmt.Errorf("press_key: %w", err)
+	}
+
+	if selector != "" {
+		selJSON, _ := json.Marshal(selector)
+		expr := fmt.Sprintf(`(() => {
+			const el = document.querySelector(%s);
+			if (!el) return { ok: false, error: "element not found" };
+			el.scrollIntoView({ block: "center", inline: "center" });
+			el.focus();
+			return { ok: true };
+		})()`, string(selJSON))
+		var res struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := p.evalJSON(ctx, expr, &res); err != nil {
+			return err
+		}
+		if !res.OK {
+			return fmt.Errorf("press_key %q on %q: %s", key, selector, res.Error)
+		}
+	}
+
+	downParams := map[string]any{
+		"type":                  "rawKeyDown",
+		"key":                   key,
+		"code":                  code,
+		"windowsVirtualKeyCode": keyCode,
+		"nativeVirtualKeyCode":  keyCode,
+		"modifiers":             modMask,
+	}
+	if text != "" {
+		downParams["text"] = text
+		downParams["unmodifiedText"] = text
+	}
+	if err := p.browser.send(ctx, p.sessionID, "Input.dispatchKeyEvent", downParams, nil); err != nil {
+		return fmt.Errorf("press_key %q (rawKeyDown): %w", key, err)
+	}
+
+	upParams := map[string]any{
+		"type":                  "keyUp",
+		"key":                   key,
+		"code":                  code,
+		"windowsVirtualKeyCode": keyCode,
+		"nativeVirtualKeyCode":  keyCode,
+		"modifiers":             modMask,
+	}
+	if err := p.browser.send(ctx, p.sessionID, "Input.dispatchKeyEvent", upParams, nil); err != nil {
+		return fmt.Errorf("press_key %q (keyUp): %w", key, err)
+	}
+	return nil
+}
+
+func keyModifiersMask(modifiers []string) (int, error) {
+	mask := 0
+	for _, m := range modifiers {
+		switch strings.ToLower(strings.TrimSpace(m)) {
+		case "alt":
+			mask |= 1
+		case "control", "ctrl":
+			mask |= 2
+		case "meta", "cmd", "command":
+			mask |= 4
+		case "shift":
+			mask |= 8
+		default:
+			return 0, fmt.Errorf("invalid modifier %q (expected Meta, Control, Shift, or Alt)", m)
+		}
+	}
+	return mask, nil
+}
+
+func keyDescriptor(key string, modMask int) (code string, keyCode int, text string, err error) {
+	switch key {
+	case "Escape":
+		return "Escape", 27, "", nil
+	case "Enter":
+		t := "\r"
+		if modMask&(2|4) != 0 {
+			t = ""
+		}
+		return "Enter", 13, t, nil
+	case "ArrowRight":
+		return "ArrowRight", 39, "", nil
+	case "ArrowLeft":
+		return "ArrowLeft", 37, "", nil
+	case "ArrowUp":
+		return "ArrowUp", 38, "", nil
+	case "ArrowDown":
+		return "ArrowDown", 40, "", nil
+	case "Tab":
+		return "Tab", 9, "", nil
+	case "Backspace":
+		return "Backspace", 8, "", nil
+	}
+	if utf8.RuneCountInString(key) != 1 {
+		return "", 0, "", fmt.Errorf("unsupported key %q (expected Escape, Enter, Arrow*, Tab, Backspace, or a single character)", key)
+	}
+	r, _ := utf8.DecodeRuneInString(key)
+	t := key
+	if modMask&(2|4) != 0 {
+		t = ""
+	}
+	switch {
+	case r == ' ':
+		return "Space", 32, t, nil
+	case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+		upper := unicode.ToUpper(r)
+		return "Key" + string(upper), int(upper), t, nil
+	case r >= '0' && r <= '9':
+		return "Digit" + string(r), int(r), t, nil
+	default:
+		return "", int(unicode.ToUpper(r)), t, nil
+	}
+}
+
+// UploadFile attaches local files to an <input type="file"> element via DOM.setFileInputFiles.
+func (p *Page) UploadFile(ctx context.Context, selector string, files []string) error {
+	if selector == "" {
+		return fmt.Errorf("upload_file: selector is required")
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("upload_file: at least one file is required")
+	}
+	absFiles := make([]string, len(files))
+	for i, f := range files {
+		abs, err := filepath.Abs(f)
+		if err != nil {
+			return fmt.Errorf("upload_file: resolve %q: %w", f, err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return fmt.Errorf("upload_file: file %q not accessible: %w", f, err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("upload_file: %q is a directory, expected a file", f)
+		}
+		absFiles[i] = abs
+	}
+
+	var docRes struct {
+		Root struct {
+			NodeID int `json:"nodeId"`
+		} `json:"root"`
+	}
+	if err := p.browser.send(ctx, p.sessionID, "DOM.getDocument", map[string]any{"depth": 1}, &docRes); err != nil {
+		return fmt.Errorf("upload_file: DOM.getDocument: %w", err)
+	}
+	var qRes struct {
+		NodeID int `json:"nodeId"`
+	}
+	if err := p.browser.send(ctx, p.sessionID, "DOM.querySelector", map[string]any{
+		"nodeId":   docRes.Root.NodeID,
+		"selector": selector,
+	}, &qRes); err != nil {
+		return fmt.Errorf("upload_file: DOM.querySelector %q: %w", selector, err)
+	}
+	if qRes.NodeID == 0 {
+		return fmt.Errorf("upload_file %q: element not found", selector)
+	}
+	if err := p.browser.send(ctx, p.sessionID, "DOM.setFileInputFiles", map[string]any{
+		"nodeId": qRes.NodeID,
+		"files":  absFiles,
+	}, nil); err != nil {
+		return fmt.Errorf("upload_file %q: DOM.setFileInputFiles: %w", selector, err)
+	}
+	return nil
+}
+
+// EmulateMedia configures prefers-reduced-motion, prefers-color-scheme, and/or CSS media type.
+func (p *Page) EmulateMedia(ctx context.Context, opts driver.MediaOptions) error {
+	params := map[string]any{}
+	var features []map[string]string
+
+	if rm := strings.ToLower(strings.TrimSpace(opts.ReducedMotion)); rm != "" {
+		if rm != "reduce" && rm != "no-preference" {
+			return fmt.Errorf("emulate_media: invalid reduced_motion %q (expected reduce or no-preference)", opts.ReducedMotion)
+		}
+		features = append(features, map[string]string{"name": "prefers-reduced-motion", "value": rm})
+	}
+	if cs := strings.ToLower(strings.TrimSpace(opts.ColorScheme)); cs != "" {
+		if cs != "light" && cs != "dark" && cs != "no-preference" {
+			return fmt.Errorf("emulate_media: invalid color_scheme %q (expected light, dark, or no-preference)", opts.ColorScheme)
+		}
+		features = append(features, map[string]string{"name": "prefers-color-scheme", "value": cs})
+	}
+	if m := strings.ToLower(strings.TrimSpace(opts.Media)); m != "" {
+		if m != "screen" && m != "print" {
+			return fmt.Errorf("emulate_media: invalid media %q (expected screen or print)", opts.Media)
+		}
+		params["media"] = m
+	}
+	if len(features) > 0 {
+		params["features"] = features
+	}
+	if len(params) == 0 {
+		return nil
+	}
+	return p.browser.send(ctx, p.sessionID, "Emulation.setEmulatedMedia", params, nil)
+}
+
+// Hover computes the center of selector via getBoundingClientRect() and dispatches mouseMoved.
+func (p *Page) Hover(ctx context.Context, selector string) error {
+	selJSON, _ := json.Marshal(selector)
+	expr := fmt.Sprintf(`(() => {
+		const el = document.querySelector(%s);
+		if (!el) return { ok: false, error: "element not found" };
+		el.scrollIntoView({ block: "center", inline: "center" });
+		const r = el.getBoundingClientRect();
+		return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+	})()`, string(selJSON))
+	var res struct {
+		OK    bool    `json:"ok"`
+		Error string  `json:"error"`
+		X     float64 `json:"x"`
+		Y     float64 `json:"y"`
+	}
+	if err := p.evalJSON(ctx, expr, &res); err != nil {
+		return err
+	}
+	if !res.OK {
+		return fmt.Errorf("hover %q: %s", selector, res.Error)
+	}
+	if err := p.browser.send(ctx, p.sessionID, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mouseMoved",
+		"x":    res.X,
+		"y":    res.Y,
+	}, nil); err != nil {
+		return fmt.Errorf("hover %q: %w", selector, err)
+	}
+	return nil
+}
+
+// SelectOption sets a <select> element's value (matching option value or text) and fires input + change.
+func (p *Page) SelectOption(ctx context.Context, selector, value string) error {
+	selJSON, _ := json.Marshal(selector)
+	valJSON, _ := json.Marshal(value)
+	expr := fmt.Sprintf(`(() => {
+		const el = document.querySelector(%s);
+		if (!el) return { ok: false, error: "element not found" };
+		if (el.tagName !== "SELECT") return { ok: false, error: "element is <" + el.tagName.toLowerCase() + ">, expected <select>" };
+		const target = %s;
+		let idx = -1;
+		for (let i = 0; i < el.options.length; i++) {
+			if (el.options[i].value === target) { idx = i; break; }
+		}
+		if (idx === -1) {
+			const trimmed = target.trim();
+			for (let i = 0; i < el.options.length; i++) {
+				if ((el.options[i].textContent || "").trim() === trimmed) { idx = i; break; }
+			}
+		}
+		if (idx === -1) return { ok: false, error: "option " + JSON.stringify(target) + " not found (" + el.options.length + " options available)" };
+		el.selectedIndex = idx;
+		const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+		if (setter) setter.call(el, el.options[idx].value); else el.value = el.options[idx].value;
+		el.dispatchEvent(new Event("input", { bubbles: true }));
+		el.dispatchEvent(new Event("change", { bubbles: true }));
+		return { ok: true };
+	})()`, string(selJSON), string(valJSON))
+	var res struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := p.evalJSON(ctx, expr, &res); err != nil {
+		return err
+	}
+	if !res.OK {
+		return fmt.Errorf("select_option %q: %s", selector, res.Error)
+	}
+	return nil
+}
+
+// WaitFor polls until selector and/or text reaches the requested state ("visible", "hidden", or "attached").
+func (p *Page) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
+	if opts.Selector == "" && opts.Text == "" {
+		return fmt.Errorf("wait_for: selector or text is required")
+	}
+	state := strings.ToLower(strings.TrimSpace(opts.State))
+	if state == "" {
+		state = "visible"
+	}
+	if state != "visible" && state != "hidden" && state != "attached" {
+		return fmt.Errorf("wait_for: invalid state %q (expected visible, hidden, or attached)", opts.State)
+	}
+	timeoutMS := opts.TimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = 5000
+	}
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	deadline := time.Now().Add(timeout)
+
+	selJSON, _ := json.Marshal(opts.Selector)
+	txtJSON, _ := json.Marshal(opts.Text)
+	stateJSON, _ := json.Marshal(state)
+	expr := fmt.Sprintf(`(() => {
+		const sel = %s;
+		const txt = %s;
+		const state = %s;
+		const isVisible = (el) => {
+			if (!el) return false;
+			const cs = getComputedStyle(el);
+			if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) return false;
+			const r = el.getBoundingClientRect();
+			return r.width > 0 && r.height > 0;
+		};
+		if (sel) {
+			const el = document.querySelector(sel);
+			if (state === "attached") {
+				if (!el) return { done: false, reason: "element not attached" };
+				if (txt && !(el.textContent || "").includes(txt)) return { done: false, reason: "element text does not include target text" };
+				return { done: true };
+			}
+			if (state === "visible") {
+				if (!isVisible(el)) return { done: false, reason: el ? "element is hidden" : "element not found" };
+				if (txt && !(el.textContent || "").includes(txt)) return { done: false, reason: "element text does not include target text" };
+				return { done: true };
+			}
+			// hidden
+			if (!el || !isVisible(el)) return { done: true };
+			if (txt && !(el.textContent || "").includes(txt)) return { done: true };
+			return { done: false, reason: "element is still visible" };
+		}
+		const bodyText = document.body ? (state === "attached" ? (document.body.textContent || "") : (document.body.innerText || "")) : "";
+		const hasText = bodyText.includes(txt);
+		if (state === "hidden") {
+			return hasText ? { done: false, reason: "text is still present" } : { done: true };
+		}
+		return hasText ? { done: true } : { done: false, reason: "text not found" };
+	})()`, string(selJSON), string(txtJSON), string(stateJSON))
+
+	var lastReason string
+	for {
+		var res struct {
+			Done   bool   `json:"done"`
+			Reason string `json:"reason"`
+		}
+		if err := p.evalJSON(ctx, expr, &res); err != nil {
+			lastReason = err.Error()
+		} else if res.Done {
+			return nil
+		} else {
+			lastReason = res.Reason
+		}
+
+		if time.Now().After(deadline) {
+			target := opts.Selector
+			if target != "" && opts.Text != "" {
+				target = fmt.Sprintf("selector=%q text=%q", opts.Selector, opts.Text)
+			} else if target != "" {
+				target = fmt.Sprintf("selector=%q", opts.Selector)
+			} else {
+				target = fmt.Sprintf("text=%q", opts.Text)
+			}
+			return fmt.Errorf("wait_for timed out after %s waiting for %s to be %s (%s)", timeout, target, state, lastReason)
+		}
+
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// AssertText verifies that the textContent of selector matches contains and/or equals.
+func (p *Page) AssertText(ctx context.Context, selector, contains, equals string) error {
+	if selector == "" {
+		return fmt.Errorf("assert_text: selector is required")
+	}
+	selJSON, _ := json.Marshal(selector)
+	expr := fmt.Sprintf(`(() => {
+		const el = document.querySelector(%s);
+		if (!el) return { ok: false, error: "element not found" };
+		return { ok: true, text: el.textContent || "" };
+	})()`, string(selJSON))
+	var res struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+		Text  string `json:"text"`
+	}
+	if err := p.evalJSON(ctx, expr, &res); err != nil {
+		return err
+	}
+	if !res.OK {
+		return fmt.Errorf("assert_text %q: %s", selector, res.Error)
+	}
+	if equals != "" && strings.TrimSpace(res.Text) != strings.TrimSpace(equals) {
+		return fmt.Errorf("assert_text %q: got %q, want equals %q", selector, strings.TrimSpace(res.Text), strings.TrimSpace(equals))
+	}
+	if contains != "" && !strings.Contains(res.Text, contains) {
+		return fmt.Errorf("assert_text %q: got %q, want contains %q", selector, res.Text, contains)
+	}
+	return nil
+}
+
+// AssertURL verifies window.location.href against contains and/or equals.
+func (p *Page) AssertURL(ctx context.Context, contains, equals string) error {
+	var href string
+	if err := p.evalJSON(ctx, `window.location.href`, &href); err != nil {
+		return fmt.Errorf("assert_url: %w", err)
+	}
+	if equals != "" && href != equals {
+		return fmt.Errorf("assert_url: got %q, want equals %q", href, equals)
+	}
+	if contains != "" && !strings.Contains(href, contains) {
+		return fmt.Errorf("assert_url: got %q, want contains %q", href, contains)
+	}
+	return nil
+}
+
+// Eval evaluates script via Runtime.evaluate with awaitPromise=true and returnByValue=true.
+func (p *Page) Eval(ctx context.Context, script string) (any, error) {
+	if strings.TrimSpace(script) == "" {
+		return nil, fmt.Errorf("eval: script is required")
+	}
+	var val any
+	if err := p.evalJSON(ctx, script, &val); err != nil {
+		return nil, err
+	}
+	return val, nil
+}
+
+// SetStorage seeds cookies via Network.setCookie and localStorage/sessionStorage via Runtime.evaluate.
+func (p *Page) SetStorage(ctx context.Context, spec driver.StorageSpec) error {
+	for _, c := range spec.Cookies {
+		params := map[string]any{
+			"name":  c.Name,
+			"value": c.Value,
+		}
+		if c.URL != "" {
+			params["url"] = c.URL
+		}
+		if c.Domain != "" {
+			params["domain"] = c.Domain
+		}
+		if c.Path != "" {
+			params["path"] = c.Path
+		}
+		if c.HTTPOnly {
+			params["httpOnly"] = true
+		}
+		if c.Secure {
+			params["secure"] = true
+		}
+		var res struct {
+			Success bool `json:"success"`
+		}
+		if err := p.browser.send(ctx, p.sessionID, "Network.setCookie", params, &res); err != nil {
+			return fmt.Errorf("set_storage cookie %q: %w", c.Name, err)
+		}
+		if !res.Success {
+			return fmt.Errorf("set_storage cookie %q: browser rejected cookie", c.Name)
+		}
+	}
+
+	if len(spec.LocalStorage) > 0 {
+		lsJSON, _ := json.Marshal(spec.LocalStorage)
+		expr := fmt.Sprintf(`(() => {
+			const data = %s;
+			for (const [k, v] of Object.entries(data)) localStorage.setItem(k, v);
+			return true;
+		})()`, string(lsJSON))
+		if err := p.evalJSON(ctx, expr, nil); err != nil {
+			return fmt.Errorf("set_storage local_storage (ensure cdp.visit ran first for this origin): %w", err)
+		}
+	}
+
+	if len(spec.SessionStorage) > 0 {
+		ssJSON, _ := json.Marshal(spec.SessionStorage)
+		expr := fmt.Sprintf(`(() => {
+			const data = %s;
+			for (const [k, v] of Object.entries(data)) sessionStorage.setItem(k, v);
+			return true;
+		})()`, string(ssJSON))
+		if err := p.evalJSON(ctx, expr, nil); err != nil {
+			return fmt.Errorf("set_storage session_storage (ensure cdp.visit ran first for this origin): %w", err)
+		}
 	}
 	return nil
 }

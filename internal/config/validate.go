@@ -36,7 +36,12 @@ var (
 		"http": true, "mcp": true, "parity": true,
 		"cdp.visit": true, "cdp.click": true, "cdp.fill": true,
 		"cdp.expect_visible": true, "cdp.check_invariants": true, "cdp.screenshot": true,
+		"cdp.press_key": true, "cdp.upload_file": true, "cdp.emulate_media": true,
+		"cdp.hover": true, "cdp.select_option": true, "cdp.wait_for": true,
+		"cdp.assert_text": true, "cdp.assert_url": true, "cdp.eval": true,
+		"cdp.set_storage": true,
 	}
+	validModifiers = map[string]bool{"meta": true, "cmd": true, "command": true, "control": true, "ctrl": true, "shift": true, "alt": true}
 )
 
 // ValidateConfig validates a rig.jsonc Config.
@@ -300,7 +305,7 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 				File:    file,
 				Pointer: ptr + "/kind",
 				Message: fmt.Sprintf("unknown step kind %q", st.Kind),
-				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.visit, cdp.click, cdp.fill, cdp.expect_visible, cdp.check_invariants, cdp.screenshot",
+				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.visit, cdp.click, cdp.fill, cdp.expect_visible, cdp.check_invariants, cdp.screenshot, cdp.press_key, cdp.upload_file, cdp.emulate_media, cdp.hover, cdp.select_option, cdp.wait_for, cdp.assert_text, cdp.assert_url, cdp.eval, cdp.set_storage",
 			})
 			continue
 		}
@@ -355,7 +360,7 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 			if st.ColorScheme != "" && st.ColorScheme != "light" && st.ColorScheme != "dark" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/color_scheme", Message: fmt.Sprintf("invalid color_scheme %q", st.ColorScheme), Hint: `use "light" or "dark"`})
 			}
-		case "cdp.click", "cdp.expect_visible":
+		case "cdp.click", "cdp.expect_visible", "cdp.hover":
 			if st.Selector == "" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: st.Kind + " requires selector", Hint: `set "selector": "#submit-btn"`})
 			}
@@ -366,6 +371,70 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 		case "cdp.screenshot":
 			if st.State == "" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/state", Message: "cdp.screenshot requires state", Hint: `set "state": "dashboard-light"`})
+			}
+		case "cdp.press_key":
+			if st.Key == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/key", Message: "cdp.press_key requires key", Hint: `set "key": "Enter" or "Escape"`})
+			}
+			for j, m := range st.Modifiers {
+				if !validModifiers[strings.ToLower(strings.TrimSpace(m))] {
+					errs = append(errs, ValidationError{
+						File:    file,
+						Pointer: fmt.Sprintf("%s/modifiers/%d", ptr, j),
+						Message: fmt.Sprintf("invalid modifier %q", m),
+						Hint:    `use one of: "Meta", "Control", "Shift", "Alt"`,
+					})
+				}
+			}
+		case "cdp.upload_file":
+			if st.Selector == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: "cdp.upload_file requires selector", Hint: `set "selector": "input[type=file]"`})
+			}
+			if len(st.Files) == 0 {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/files", Message: "cdp.upload_file requires at least one file", Hint: `set "files": ["fixtures/sample.png"]`})
+			}
+		case "cdp.emulate_media":
+			if st.ReducedMotion != "" && st.ReducedMotion != "reduce" && st.ReducedMotion != "no-preference" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/reduced_motion", Message: fmt.Sprintf("invalid reduced_motion %q", st.ReducedMotion), Hint: `use "reduce" or "no-preference"`})
+			}
+			if st.ColorScheme != "" && st.ColorScheme != "light" && st.ColorScheme != "dark" && st.ColorScheme != "no-preference" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/color_scheme", Message: fmt.Sprintf("invalid color_scheme %q", st.ColorScheme), Hint: `use "light", "dark", or "no-preference"`})
+			}
+			if st.Media != "" && st.Media != "screen" && st.Media != "print" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/media", Message: fmt.Sprintf("invalid media %q", st.Media), Hint: `use "screen" or "print"`})
+			}
+		case "cdp.select_option":
+			if st.Selector == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: "cdp.select_option requires selector", Hint: `set "selector": "select#country"`})
+			}
+			if st.Value == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/value", Message: "cdp.select_option requires value", Hint: `set "value": "us"`})
+			}
+		case "cdp.wait_for":
+			if st.Selector == "" && st.Text == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr, Message: "cdp.wait_for requires selector or text", Hint: `set "selector": "#modal" or "text": "Saved"`})
+			}
+			if st.State != "" && st.State != "visible" && st.State != "hidden" && st.State != "attached" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/state", Message: fmt.Sprintf("invalid wait_for state %q", st.State), Hint: `use "visible", "hidden", or "attached"`})
+			}
+			if st.TimeoutMS < 0 {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/timeout_ms", Message: fmt.Sprintf("timeout_ms %d must be >= 0", st.TimeoutMS), Hint: `set "timeout_ms": 5000`})
+			}
+		case "cdp.assert_text":
+			if st.Selector == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: "cdp.assert_text requires selector", Hint: `set "selector": "#status"`})
+			}
+		case "cdp.assert_url":
+			// contains and/or equals are optional
+		case "cdp.eval":
+			if strings.TrimSpace(st.Script) == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/script", Message: "cdp.eval requires script", Hint: `set "script": "document.title"`})
+			}
+		case "cdp.set_storage":
+			for j, c := range st.Cookies {
+				if c.Name == "" {
+					errs = append(errs, ValidationError{File: file, Pointer: fmt.Sprintf("%s/cookies/%d/name", ptr, j), Message: "cookie requires name", Hint: `set "name": "session"`})
+				}
 			}
 		}
 	}

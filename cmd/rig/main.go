@@ -28,7 +28,7 @@ import (
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.3.1"
+const version = "0.4.0"
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))
@@ -595,6 +595,7 @@ func cmdRun(args []string) int {
 		FlowFilter:  *flowFilter,
 		ActorFilter: *actorFilter,
 		Concurrency: *concurrency,
+		BaseDir:     filepath.Dir(*cfgPath),
 	}
 
 	// Avoid split-brain simulator state: if an external `rig sim` is already

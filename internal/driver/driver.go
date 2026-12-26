@@ -46,6 +46,39 @@ type VisitResult struct {
 	Failures []InvariantFailure `json:"failures,omitempty"`
 }
 
+// CookieSpec describes a browser cookie for BrowserDriver.SetStorage.
+type CookieSpec struct {
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	URL      string `json:"url,omitempty"`
+	Domain   string `json:"domain,omitempty"`
+	Path     string `json:"path,omitempty"`
+	HTTPOnly bool   `json:"http_only,omitempty"`
+	Secure   bool   `json:"secure,omitempty"`
+}
+
+// MediaOptions configures CSS media feature emulation.
+type MediaOptions struct {
+	ReducedMotion string `json:"reduced_motion,omitempty"` // "reduce" | "no-preference"
+	ColorScheme   string `json:"color_scheme,omitempty"`   // "light" | "dark" | "no-preference"
+	Media         string `json:"media,omitempty"`          // "screen" | "print"
+}
+
+// WaitForOptions configures polling for an element or text condition.
+type WaitForOptions struct {
+	Selector  string `json:"selector,omitempty"`
+	Text      string `json:"text,omitempty"`
+	State     string `json:"state,omitempty"`      // "visible" (default) | "hidden" | "attached"
+	TimeoutMS int    `json:"timeout_ms,omitempty"` // default 5000
+}
+
+// StorageSpec defines browser storage entries and cookies to seed.
+type StorageSpec struct {
+	LocalStorage   map[string]string `json:"local_storage,omitempty"`
+	SessionStorage map[string]string `json:"session_storage,omitempty"`
+	Cookies        []CookieSpec      `json:"cookies,omitempty"`
+}
+
 // UIDriver abstracts UI automation across Web CDP (Phase 2) and mobile simulators
 // like mote for iOS/Android (Phase 3).
 type UIDriver interface {
@@ -56,4 +89,21 @@ type UIDriver interface {
 	CheckInvariants(ctx context.Context) ([]InvariantFailure, error)
 	Screenshot(ctx context.Context, opts ScreenshotOptions) ([]byte, error)
 	Close() error
+}
+
+// BrowserDriver extends UIDriver with full browser-automation verbs.
+// Non-browser drivers (such as mote) implement only UIDriver; callers
+// type-assert to BrowserDriver and return a clear error if unsupported.
+type BrowserDriver interface {
+	UIDriver
+	PressKey(ctx context.Context, selector, key string, modifiers []string) error
+	UploadFile(ctx context.Context, selector string, files []string) error
+	EmulateMedia(ctx context.Context, opts MediaOptions) error
+	Hover(ctx context.Context, selector string) error
+	SelectOption(ctx context.Context, selector, value string) error
+	WaitFor(ctx context.Context, opts WaitForOptions) error
+	AssertText(ctx context.Context, selector, contains, equals string) error
+	AssertURL(ctx context.Context, contains, equals string) error
+	Eval(ctx context.Context, script string) (any, error)
+	SetStorage(ctx context.Context, spec StorageSpec) error
 }

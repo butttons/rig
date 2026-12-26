@@ -66,6 +66,16 @@ Step Kinds:
   - cdp.visit          Navigate in isolated incognito BrowserContext + check universal invariants
   - cdp.click          Click element matching CSS selector
   - cdp.fill           Fill input/textarea value and fire input/change events
+  - cdp.press_key      Dispatch rawKeyDown + keyUp (optional selector focus + modifiers)
+  - cdp.upload_file    Set files on <input type="file"> (resolved relative to flow/config dir)
+  - cdp.emulate_media  Emulate reduced_motion, color_scheme, and/or media (screen|print)
+  - cdp.hover          Move mouse to element center via getBoundingClientRect()
+  - cdp.select_option  Select <select> option by value or text and fire input+change
+  - cdp.wait_for       Poll until selector/text is visible, hidden, or attached
+  - cdp.assert_text    Assert element textContent (contains and/or equals)
+  - cdp.assert_url     Assert window.location.href (contains and/or equals)
+  - cdp.eval           Evaluate JS (awaitPromise + returnByValue) with optional equals/contains
+  - cdp.set_storage    Seed local_storage, session_storage, and cookies via CDP
   - cdp.expect_visible Assert CSS selector is rendered and visible
   - cdp.check_invariants Run layout & runtime invariants on current page
   - cdp.screenshot     Capture PNG, diff against rig/baselines/<flow>/<state>.png
@@ -134,7 +144,25 @@ Engine:
   - Raw Go CDP over RFC 6455 WebSocket (zero Node/Playwright runtime overhead)
   - Auto-discovers Chrome/Chromium (override with RIG_CHROME_BIN=/path/to/chrome)
   - Single browser process with parallel isolated incognito BrowserContext per actor/flow
-  - Emulates viewport (e.g. 1280x800, 390x844) and prefers-color-scheme (light | dark)
+  - Emulates viewport (e.g. 1280x800, 390x844), color_scheme (light|dark|no-preference), reduced_motion, and media (screen|print)
+
+Browser Verbs (BrowserDriver):
+  - cdp.visit          Navigate + run universal invariants
+  - cdp.click          Click CSS selector
+  - cdp.fill           Fill input/textarea + fire input/change
+  - cdp.press_key      Key event (Escape, Enter, Arrow*, Tab, Backspace, char) + modifiers
+  - cdp.upload_file    Attach local files to <input type="file">
+  - cdp.emulate_media  Emulate reduced_motion, color_scheme, and/or screen|print media
+  - cdp.hover          Dispatch mouseMoved to element center
+  - cdp.select_option  Choose <select> option by value or label text
+  - cdp.wait_for       Poll selector/text until visible (default), hidden, or attached
+  - cdp.assert_text    Assert element textContent (contains/equals)
+  - cdp.assert_url     Assert window.location.href (contains/equals)
+  - cdp.eval           Evaluate JS expression/IIFE (awaitPromise=true, returnByValue=true)
+  - cdp.set_storage    Seed localStorage, sessionStorage, and cookies without UI login
+  - cdp.expect_visible Assert selector is rendered & visible
+  - cdp.check_invariants Run layout & runtime invariants
+  - cdp.screenshot     Capture PNG & diff against rig/baselines/<flow>/<state>.png
 
 Universal Invariants (checked automatically on cdp.visit & cdp.check_invariants):
   - no-console-error      zero Runtime.exceptionThrown / console.error

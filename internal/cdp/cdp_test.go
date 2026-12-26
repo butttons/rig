@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -290,5 +292,214 @@ func TestVisitSettleLatencyLoopback(t *testing.T) {
 	}
 	if elapsed := time.Since(startHang); elapsed > 2500*time.Millisecond {
 		t.Fatalf("hanging-subresource visit took %s, want < 2.5s", elapsed)
+	}
+}
+
+func TestBrowserDriverVerbs(t *testing.T) {
+	if _, err := DiscoverChrome(); err != nil {
+		t.Skipf("no local Chrome/Chromium installed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	uploadPath := filepath.Join(tmpDir, "hello.txt")
+	if err := os.WriteFile(uploadPath, []byte("rig-upload-test"), 0o600); err != nil {
+		t.Fatalf("write upload fixture: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/verbs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Verbs</title></head><body>
+  <input id="key-input" type="text" />
+  <div id="key-log"></div>
+  <input id="file-input" type="file" />
+  <div id="file-name"></div>
+  <button id="hover-btn" style="width:120px;height:40px">Hover me</button>
+  <div id="hover-out">idle</div>
+  <select id="country">
+    <option value="us">United States</option>
+    <option value="jp">Japan</option>
+  </select>
+  <div id="select-out">none</div>
+  <div id="delayed" style="display:none">Later Text</div>
+  <button id="show-delayed" onclick="setTimeout(() => { const d = document.getElementById('delayed'); d.style.display = 'block'; }, 120)">Show</button>
+  <div id="greeting">  Hello World  </div>
+  <script>
+    const ki = document.getElementById('key-input');
+    ki.addEventListener('keydown', (e) => {
+      document.getElementById('key-log').textContent = e.key + ':' + (e.metaKey ? 'M' : '') + (e.shiftKey ? 'S' : '') + (e.ctrlKey ? 'C' : '') + (e.altKey ? 'A' : '');
+    });
+    document.getElementById('file-input').addEventListener('change', (e) => {
+      const f = e.target.files[0];
+      document.getElementById('file-name').textContent = f ? f.name : '';
+    });
+    document.getElementById('hover-btn').addEventListener('mousemove', () => {
+      document.getElementById('hover-out').textContent = 'hovered';
+    });
+    document.getElementById('country').addEventListener('change', (e) => {
+      document.getElementById('select-out').textContent = e.target.value;
+    });
+  </script>
+</body></html>`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	browser, err := Launch(ctx, Options{MaxTabs: 2})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	defer browser.Close()
+
+	page, err := browser.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("NewPage: %v", err)
+	}
+	defer page.Close()
+
+	if _, err := page.Visit(ctx, srv.URL+"/verbs", driver.VisitOptions{
+		Viewport: &driver.Viewport{Width: 1280, Height: 800},
+	}); err != nil {
+		t.Fatalf("Visit /verbs: %v", err)
+	}
+
+	// 1. PressKey with focus selector and modifiers.
+	if err := page.PressKey(ctx, "#key-input", "k", []string{"Meta", "Shift"}); err != nil {
+		t.Fatalf("PressKey Meta+Shift+k: %v", err)
+	}
+	if err := page.AssertText(ctx, "#key-log", "k:MS", "k:MS"); err != nil {
+		t.Fatalf("AssertText #key-log after Meta+Shift+k: %v", err)
+	}
+	if err := page.PressKey(ctx, "#key-input", "Enter", nil); err != nil {
+		t.Fatalf("PressKey Enter: %v", err)
+	}
+	if err := page.AssertText(ctx, "#key-log", "Enter", "Enter:"); err != nil {
+		t.Fatalf("AssertText #key-log after Enter: %v", err)
+	}
+
+	// 2. UploadFile.
+	if err := page.UploadFile(ctx, "#file-input", []string{uploadPath}); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	if err := page.AssertText(ctx, "#file-name", "", "hello.txt"); err != nil {
+		t.Fatalf("AssertText #file-name: %v", err)
+	}
+	if err := page.UploadFile(ctx, "#file-input", []string{filepath.Join(tmpDir, "missing.txt")}); err == nil {
+		t.Fatal("expected error for missing upload file")
+	}
+
+	// 3. EmulateMedia (reduced_motion, color_scheme, media).
+	if err := page.EmulateMedia(ctx, driver.MediaOptions{
+		ReducedMotion: "reduce",
+		ColorScheme:   "dark",
+		Media:         "print",
+	}); err != nil {
+		t.Fatalf("EmulateMedia: %v", err)
+	}
+	rmVal, err := page.Eval(ctx, `matchMedia("(prefers-reduced-motion: reduce)").matches`)
+	if err != nil || rmVal != true {
+		t.Fatalf("expected prefers-reduced-motion: reduce to match, got %v (err=%v)", rmVal, err)
+	}
+	csVal, err := page.Eval(ctx, `matchMedia("(prefers-color-scheme: dark)").matches`)
+	if err != nil || csVal != true {
+		t.Fatalf("expected prefers-color-scheme: dark to match, got %v (err=%v)", csVal, err)
+	}
+	mVal, err := page.Eval(ctx, `matchMedia("print").matches`)
+	if err != nil || mVal != true {
+		t.Fatalf("expected print media to match, got %v (err=%v)", mVal, err)
+	}
+
+	// 4. Hover.
+	if err := page.Hover(ctx, "#hover-btn"); err != nil {
+		t.Fatalf("Hover: %v", err)
+	}
+	if err := page.AssertText(ctx, "#hover-out", "", "hovered"); err != nil {
+		t.Fatalf("AssertText #hover-out: %v", err)
+	}
+
+	// 5. SelectOption (by value and by label text).
+	if err := page.SelectOption(ctx, "#country", "jp"); err != nil {
+		t.Fatalf("SelectOption by value: %v", err)
+	}
+	if err := page.AssertText(ctx, "#select-out", "", "jp"); err != nil {
+		t.Fatalf("AssertText #select-out (jp): %v", err)
+	}
+	if err := page.SelectOption(ctx, "#country", "United States"); err != nil {
+		t.Fatalf("SelectOption by text: %v", err)
+	}
+	if err := page.AssertText(ctx, "#select-out", "", "us"); err != nil {
+		t.Fatalf("AssertText #select-out (us): %v", err)
+	}
+
+	// 6. WaitFor (hidden -> click -> visible -> text).
+	if err := page.WaitFor(ctx, driver.WaitForOptions{Selector: "#delayed", State: "hidden", TimeoutMS: 1000}); err != nil {
+		t.Fatalf("WaitFor hidden: %v", err)
+	}
+	if err := page.WaitFor(ctx, driver.WaitForOptions{Selector: "#delayed", State: "attached", TimeoutMS: 1000}); err != nil {
+		t.Fatalf("WaitFor attached: %v", err)
+	}
+	if err := page.Click(ctx, "#show-delayed"); err != nil {
+		t.Fatalf("Click #show-delayed: %v", err)
+	}
+	if err := page.WaitFor(ctx, driver.WaitForOptions{Selector: "#delayed", State: "visible", TimeoutMS: 2000}); err != nil {
+		t.Fatalf("WaitFor visible: %v", err)
+	}
+	if err := page.WaitFor(ctx, driver.WaitForOptions{Text: "Later Text", State: "visible", TimeoutMS: 1000}); err != nil {
+		t.Fatalf("WaitFor text: %v", err)
+	}
+	if err := page.WaitFor(ctx, driver.WaitForOptions{Selector: "#never-exists", TimeoutMS: 150}); err == nil {
+		t.Fatal("expected WaitFor timeout error for nonexistent selector")
+	}
+
+	// 7. AssertText.
+	if err := page.AssertText(ctx, "#greeting", "Hello", "Hello World"); err != nil {
+		t.Fatalf("AssertText #greeting: %v", err)
+	}
+	if err := page.AssertText(ctx, "#greeting", "Goodbye", ""); err == nil {
+		t.Fatal("expected AssertText failure for missing substring")
+	}
+
+	// 8. AssertURL.
+	if err := page.AssertURL(ctx, "/verbs", srv.URL+"/verbs"); err != nil {
+		t.Fatalf("AssertURL: %v", err)
+	}
+	if err := page.AssertURL(ctx, "/nope", ""); err == nil {
+		t.Fatal("expected AssertURL failure for wrong path")
+	}
+
+	// 9. Eval (including Promise awaiting).
+	asyncVal, err := page.Eval(ctx, `Promise.resolve("rig-" + (20 + 22))`)
+	if err != nil {
+		t.Fatalf("Eval promise: %v", err)
+	}
+	if asyncVal != "rig-42" {
+		t.Fatalf("Eval promise got %#v, want %q", asyncVal, "rig-42")
+	}
+
+	// 10. SetStorage (localStorage, sessionStorage, cookies).
+	if err := page.SetStorage(ctx, driver.StorageSpec{
+		LocalStorage:   map[string]string{"auth_token": "tok_local"},
+		SessionStorage: map[string]string{"tab_id": "tab_1"},
+		Cookies: []driver.CookieSpec{
+			{Name: "rig_sid", Value: "sid_123", URL: srv.URL, Path: "/", HTTPOnly: false},
+		},
+	}); err != nil {
+		t.Fatalf("SetStorage: %v", err)
+	}
+	gotLS, err := page.Eval(ctx, `localStorage.getItem("auth_token")`)
+	if err != nil || gotLS != "tok_local" {
+		t.Fatalf("localStorage auth_token = %#v (err=%v), want tok_local", gotLS, err)
+	}
+	gotSS, err := page.Eval(ctx, `sessionStorage.getItem("tab_id")`)
+	if err != nil || gotSS != "tab_1" {
+		t.Fatalf("sessionStorage tab_id = %#v (err=%v), want tab_1", gotSS, err)
+	}
+	gotCookie, err := page.Eval(ctx, `document.cookie`)
+	if err != nil || !strings.Contains(gotCookie.(string), "rig_sid=sid_123") {
+		t.Fatalf("document.cookie = %#v (err=%v), want rig_sid=sid_123", gotCookie, err)
 	}
 }

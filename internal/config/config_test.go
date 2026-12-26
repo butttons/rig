@@ -69,3 +69,49 @@ func TestValidateFlowErrors(t *testing.T) {
 		t.Fatalf("expected >=5 errors, got %d: %v", len(errs), errs)
 	}
 }
+
+func TestValidateCDPv04Verbs(t *testing.T) {
+	valid := &Flow{
+		ID: "cdp.v04.valid",
+		Steps: []StepSpec{
+			{Kind: "cdp.press_key", Selector: "#q", Key: "Enter", Modifiers: []string{"Meta", "Shift"}},
+			{Kind: "cdp.upload_file", Selector: "input[type=file]", Files: []string{"fixtures/a.png"}},
+			{Kind: "cdp.emulate_media", ReducedMotion: "reduce", ColorScheme: "no-preference", Media: "print"},
+			{Kind: "cdp.hover", Selector: "#menu"},
+			{Kind: "cdp.select_option", Selector: "#country", Value: "us"},
+			{Kind: "cdp.wait_for", Selector: "#toast", State: "visible", TimeoutMS: 2000},
+			{Kind: "cdp.wait_for", Text: "Saved", State: "hidden"},
+			{Kind: "cdp.assert_text", Selector: "#title", Contains: "Rig", Equals: "Rig App"},
+			{Kind: "cdp.assert_url", Contains: "/dashboard", Equals: "http://127.0.0.1:3000/dashboard"},
+			{Kind: "cdp.eval", Script: "document.title", Contains: "Rig"},
+			{
+				Kind:           "cdp.set_storage",
+				LocalStorage:   map[string]string{"k": "v"},
+				SessionStorage: map[string]string{"s": "1"},
+				Cookies:        []CookieSpec{{Name: "sid", Value: "abc", URL: "http://127.0.0.1:3000", HTTPOnly: true}},
+			},
+		},
+	}
+	if errs := ValidateFlow("valid.flow.jsonc", valid, nil); len(errs) != 0 {
+		t.Fatalf("expected 0 errors for valid v0.4 flow, got %v", errs)
+	}
+
+	invalid := &Flow{
+		ID: "cdp.v04.invalid",
+		Steps: []StepSpec{
+			{Kind: "cdp.press_key", Modifiers: []string{"Super"}},
+			{Kind: "cdp.upload_file"},
+			{Kind: "cdp.emulate_media", ReducedMotion: "fast", ColorScheme: "sepia", Media: "tv"},
+			{Kind: "cdp.hover"},
+			{Kind: "cdp.select_option"},
+			{Kind: "cdp.wait_for", State: "detached", TimeoutMS: -1},
+			{Kind: "cdp.assert_text"},
+			{Kind: "cdp.eval"},
+			{Kind: "cdp.set_storage", Cookies: []CookieSpec{{Value: "abc"}}},
+		},
+	}
+	errs := ValidateFlow("invalid.flow.jsonc", invalid, nil)
+	if len(errs) < 14 {
+		t.Fatalf("expected >=14 errors for invalid v0.4 flow, got %d: %v", len(errs), errs)
+	}
+}

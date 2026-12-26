@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -35,6 +37,7 @@ type Options struct {
 	FlowFilter  string
 	ActorFilter string
 	Concurrency int
+	BaseDir     string // optional config directory for resolving relative paths (e.g. cdp.upload_file)
 	Client      *http.Client
 }
 
@@ -208,7 +211,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			localSim = ws.eng
 			runCfg = ws.cfg
 		}
-		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, browser, browserLaunchErr, moteOpts, visStore, items[idx])
+		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, browser, browserLaunchErr, moteOpts, visStore, opts.BaseDir, items[idx])
 	}
 
 	var parallelIndices []int
@@ -315,7 +318,7 @@ func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilt
 	return items
 }
 
-func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, item workItem) CaseResult {
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir string, item workItem) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		FlowID: item.flow.ID,
@@ -392,7 +395,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 				ui = pg
 			}
 		}
-		if err := execStep(ctx, cfg, client, localSim, simBaseURL, simNamespace, ui, visStore, item.flow.ID, item.actorName, actorCopy, step); err != nil {
+		if err := execStep(ctx, cfg, client, localSim, simBaseURL, simNamespace, ui, visStore, item.flow.ID, item.flow.SourceDir, baseDir, item.actorName, actorCopy, step); err != nil {
 			res.Passed = false
 			res.FailedAt = stepLabel
 			res.RootCause = err.Error()
@@ -404,7 +407,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 	return res
 }
 
-func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL, simNamespace string, ui driver.UIDriver, visStore *visual.Store, flowID, actorName string, actor config.ActorConfig, step config.StepSpec) error {
+func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL, simNamespace string, ui driver.UIDriver, visStore *visual.Store, flowID, flowDir, baseDir, actorName string, actor config.ActorConfig, step config.StepSpec) error {
 	switch step.Kind {
 	case "sim.seed":
 		rows := make([]map[string]any, len(step.Rows))
@@ -617,8 +620,183 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		}
 		return nil
 
+	case "cdp.press_key":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.PressKey(ctx, renderActorString(step.Selector, actorName, actor), renderActorString(step.Key, actorName, actor), step.Modifiers)
+
+	case "cdp.upload_file":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		resolved := make([]string, len(step.Files))
+		for i, f := range step.Files {
+			rf, err := resolveUploadFile(renderActorString(f, actorName, actor), flowDir, baseDir)
+			if err != nil {
+				return err
+			}
+			resolved[i] = rf
+		}
+		return bd.UploadFile(ctx, renderActorString(step.Selector, actorName, actor), resolved)
+
+	case "cdp.emulate_media":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.EmulateMedia(ctx, driver.MediaOptions{
+			ReducedMotion: step.ReducedMotion,
+			ColorScheme:   step.ColorScheme,
+			Media:         step.Media,
+		})
+
+	case "cdp.hover":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.Hover(ctx, renderActorString(step.Selector, actorName, actor))
+
+	case "cdp.select_option":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.SelectOption(ctx, renderActorString(step.Selector, actorName, actor), renderActorString(step.Value, actorName, actor))
+
+	case "cdp.wait_for":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.WaitFor(ctx, driver.WaitForOptions{
+			Selector:  renderActorString(step.Selector, actorName, actor),
+			Text:      renderActorString(step.Text, actorName, actor),
+			State:     step.State,
+			TimeoutMS: step.TimeoutMS,
+		})
+
+	case "cdp.assert_text":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.AssertText(ctx,
+			renderActorString(step.Selector, actorName, actor),
+			renderActorString(step.Contains, actorName, actor),
+			renderActorString(step.Equals, actorName, actor),
+		)
+
+	case "cdp.assert_url":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.AssertURL(ctx,
+			renderActorString(step.Contains, actorName, actor),
+			renderActorString(step.Equals, actorName, actor),
+		)
+
+	case "cdp.eval":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		val, err := bd.Eval(ctx, renderActorString(step.Script, actorName, actor))
+		if err != nil {
+			return err
+		}
+		got := evalResultString(val)
+		if step.Equals != "" {
+			want := renderActorString(step.Equals, actorName, actor)
+			if got != want {
+				return fmt.Errorf("cdp.eval: got %q, want equals %q", got, want)
+			}
+		}
+		if step.Contains != "" {
+			want := renderActorString(step.Contains, actorName, actor)
+			if !strings.Contains(got, want) {
+				return fmt.Errorf("cdp.eval: got %q, want contains %q", got, want)
+			}
+		}
+		return nil
+
+	case "cdp.set_storage":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		var cookies []driver.CookieSpec
+		for _, c := range step.Cookies {
+			cookies = append(cookies, driver.CookieSpec{
+				Name:     renderActorString(c.Name, actorName, actor),
+				Value:    renderActorString(c.Value, actorName, actor),
+				URL:      renderActorString(c.URL, actorName, actor),
+				Domain:   renderActorString(c.Domain, actorName, actor),
+				Path:     renderActorString(c.Path, actorName, actor),
+				HTTPOnly: c.HTTPOnly,
+				Secure:   c.Secure,
+			})
+		}
+		return bd.SetStorage(ctx, driver.StorageSpec{
+			LocalStorage:   renderActorHeaders(step.LocalStorage, actorName, actor),
+			SessionStorage: renderActorHeaders(step.SessionStorage, actorName, actor),
+			Cookies:        cookies,
+		})
+
 	default:
 		return fmt.Errorf("unsupported step kind %q", step.Kind)
+	}
+}
+
+func requireBrowserDriver(ui driver.UIDriver, kind string) (driver.BrowserDriver, error) {
+	bd, ok := ui.(driver.BrowserDriver)
+	if !ok {
+		return nil, fmt.Errorf("%s requires a browser driver (CDP); current driver does not support browser-only verbs", kind)
+	}
+	return bd, nil
+}
+
+func resolveUploadFile(p, flowDir, baseDir string) (string, error) {
+	if filepath.IsAbs(p) {
+		if _, err := os.Stat(p); err != nil {
+			return "", fmt.Errorf("cdp.upload_file: %q not found: %w", p, err)
+		}
+		return p, nil
+	}
+	var candidates []string
+	if flowDir != "" {
+		candidates = append(candidates, filepath.Join(flowDir, p))
+	}
+	if baseDir != "" && baseDir != flowDir {
+		candidates = append(candidates, filepath.Join(baseDir, p))
+	}
+	candidates = append(candidates, p)
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			if abs, err := filepath.Abs(c); err == nil {
+				return abs, nil
+			}
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("cdp.upload_file: file %q not found (checked: %s)", p, strings.Join(candidates, ", "))
+}
+
+func evalResultString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	default:
+		if b, err := json.Marshal(x); err == nil {
+			return string(b)
+		}
+		return fmt.Sprintf("%v", x)
 	}
 }
 

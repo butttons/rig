@@ -176,40 +176,65 @@ type Flow struct {
 	Tags        []string   `json:"tags,omitempty"`
 	Serial      bool       `json:"serial,omitempty"`
 	Steps       []StepSpec `json:"steps"`
+	SourceDir   string     `json:"-"`
+}
+
+// CookieSpec describes a browser cookie for cdp.set_storage steps.
+type CookieSpec struct {
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	URL      string `json:"url,omitempty"`
+	Domain   string `json:"domain,omitempty"`
+	Path     string `json:"path,omitempty"`
+	HTTPOnly bool   `json:"http_only,omitempty"`
+	Secure   bool   `json:"secure,omitempty"`
 }
 
 // StepSpec defines one step in a flow.
 type StepSpec struct {
-	Name          string            `json:"name,omitempty"`
-	Kind          string            `json:"kind"`
-	Pack          string            `json:"pack,omitempty"`
-	Table         string            `json:"table,omitempty"`
-	Rows          []map[string]any  `json:"rows,omitempty"`
-	Fault         string            `json:"fault,omitempty"`
-	Clear         bool              `json:"clear,omitempty"`
-	Signer        string            `json:"signer,omitempty"`
-	Target        string            `json:"target,omitempty"`
-	Payload       any               `json:"payload,omitempty"`
-	Surface       string            `json:"surface,omitempty"`
-	Method        string            `json:"method,omitempty"`
-	Path          string            `json:"path,omitempty"`
-	Headers       map[string]string `json:"headers,omitempty"`
-	Body          any               `json:"body,omitempty"`
-	Tool          string            `json:"tool,omitempty"`
-	Arguments     map[string]any    `json:"arguments,omitempty"`
-	Left          *ParitySide       `json:"left,omitempty"`
-	Right         *ParitySide       `json:"right,omitempty"`
-	URL           string            `json:"url,omitempty"`
-	Selector      string            `json:"selector,omitempty"`
-	Value         string            `json:"value,omitempty"`
-	Viewport      *ViewportSpec     `json:"viewport,omitempty"`
-	ColorScheme   string            `json:"color_scheme,omitempty"`
-	AllowExternal bool              `json:"allow_external,omitempty"`
-	State         string            `json:"state,omitempty"`
-	FullPage      bool              `json:"full_page,omitempty"`
-	Tolerance     *uint8            `json:"tolerance,omitempty"`
-	Masks         []MaskSpec        `json:"masks,omitempty"`
-	Expect        *ExpectSpec       `json:"expect,omitempty"`
+	Name           string            `json:"name,omitempty"`
+	Kind           string            `json:"kind"`
+	Pack           string            `json:"pack,omitempty"`
+	Table          string            `json:"table,omitempty"`
+	Rows           []map[string]any  `json:"rows,omitempty"`
+	Fault          string            `json:"fault,omitempty"`
+	Clear          bool              `json:"clear,omitempty"`
+	Signer         string            `json:"signer,omitempty"`
+	Target         string            `json:"target,omitempty"`
+	Payload        any               `json:"payload,omitempty"`
+	Surface        string            `json:"surface,omitempty"`
+	Method         string            `json:"method,omitempty"`
+	Path           string            `json:"path,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Body           any               `json:"body,omitempty"`
+	Tool           string            `json:"tool,omitempty"`
+	Arguments      map[string]any    `json:"arguments,omitempty"`
+	Left           *ParitySide       `json:"left,omitempty"`
+	Right          *ParitySide       `json:"right,omitempty"`
+	URL            string            `json:"url,omitempty"`
+	Selector       string            `json:"selector,omitempty"`
+	Value          string            `json:"value,omitempty"`
+	Key            string            `json:"key,omitempty"`
+	Modifiers      []string          `json:"modifiers,omitempty"`
+	Files          []string          `json:"files,omitempty"`
+	ReducedMotion  string            `json:"reduced_motion,omitempty"`
+	Media          string            `json:"media,omitempty"`
+	Text           string            `json:"text,omitempty"`
+	TimeoutMS      int               `json:"timeout_ms,omitempty"`
+	Contains       string            `json:"contains,omitempty"`
+	Equals         string            `json:"equals,omitempty"`
+	Script         string            `json:"script,omitempty"`
+	LocalStorage   map[string]string `json:"local_storage,omitempty"`
+	SessionStorage map[string]string `json:"session_storage,omitempty"`
+	Cookies        []CookieSpec      `json:"cookies,omitempty"`
+	Viewport       *ViewportSpec     `json:"viewport,omitempty"`
+	ColorScheme    string            `json:"color_scheme,omitempty"`
+	AllowExternal  bool              `json:"allow_external,omitempty"`
+	State          string            `json:"state,omitempty"`
+	FullPage       bool              `json:"full_page,omitempty"`
+	Tolerance      *uint8            `json:"tolerance,omitempty"`
+	Masks          []MaskSpec        `json:"masks,omitempty"`
+	Expect         *ExpectSpec       `json:"expect,omitempty"`
 }
 
 // ViewportSpec specifies browser viewport dimensions for cdp.visit steps.
@@ -354,7 +379,16 @@ func LoadFlow(path string) (*Flow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ParseFlow(b, path)
+	f, err := ParseFlow(b, path)
+	if err != nil {
+		return nil, err
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		f.SourceDir = filepath.Dir(abs)
+	} else {
+		f.SourceDir = filepath.Dir(path)
+	}
+	return f, nil
 }
 
 // ParseFlow parses raw JSONC bytes into a Flow.
