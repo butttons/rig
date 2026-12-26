@@ -29,7 +29,7 @@ import (
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.7.0"
+const version = "0.7.1"
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))
@@ -583,11 +583,12 @@ func cmdRun(args []string) int {
 	actorFilter := fs.String("actor", "", "run only a specific actor name")
 	concurrency := fs.Int("concurrency", 0, "parallel worker count (default from rig.jsonc)")
 	recordFmt := fs.String("record", "", "record CDP flows to video/GIF (auto|mp4|gif; env RIG_RECORD)")
+	noStitch := fs.Bool("no-stitch", false, "disable automatic stitched suite.<ext> reel when recording")
 	slowmo := fs.Int("slowmo", 0, "optional per-step delay in ms for UI/CDP steps (default 0)")
 	asJSON := fs.Bool("json", false, "output JSON report")
 	full := fs.Bool("full", false, "disable head+tail stdout bounding")
 	if err := fs.Parse(normArgs); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig run [--flow <id>] [--actor <actor>] [--record auto|mp4|gif] [--slowmo <ms>] [--json]")
+		return printCLIError(os.Stderr, err.Error(), "rig run [--flow <id>] [--actor <actor>] [--record auto|mp4|gif] [--no-stitch] [--slowmo <ms>] [--json]")
 	}
 
 	recordVal := strings.TrimSpace(*recordFmt)
@@ -620,6 +621,7 @@ func cmdRun(args []string) int {
 		Concurrency:  *concurrency,
 		BaseDir:      filepath.Dir(*cfgPath),
 		RecordFormat: recordVal,
+		NoStitch:     *noStitch,
 		SlowMoMS:     *slowmo,
 	}
 
@@ -676,6 +678,11 @@ func cmdRun(args []string) int {
 		if len(rep.Visual.Videos) > 0 {
 			fmt.Fprintf(&b, "VIDEOS      count=%d dir=%s format=%s\n",
 				len(rep.Visual.Videos), filepath.Join(rep.Visual.OutDir, "videos"), rep.Visual.Videos[0].Format)
+		}
+		if rep.Visual.SuiteVideo != nil && rep.Visual.SuiteVideo.Path != "" {
+			sv := rep.Visual.SuiteVideo
+			fmt.Fprintf(&b, "SUITE VIDEO path=%s format=%s frames=%d duration=%dms bytes=%d\n",
+				sv.Path, sv.Format, sv.Frames, sv.DurationMS, sv.Bytes)
 		}
 	}
 	if len(rep.Clusters) > 0 {

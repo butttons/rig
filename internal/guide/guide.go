@@ -22,7 +22,7 @@ Quick Start:
   rig sim --listen 127.0.0.1:18080                  # start stateful HTTP/SSE/webhook simulator
   rig up                                            # start simulator + optional pg-proxy
   rig run --flow <id> --actor <actor>               # run parallel actor x flow matrix
-  rig run --record auto [--slowmo 150]              # record CDP flows to MP4 (ffmpeg) or GIF
+  rig run --record auto [--no-stitch] [--slowmo 150] # record CDP flows + stitched suite reel
   rig diff [--open]                                 # inspect visual diffs & filmstrip HTML
   rig bless [filter]                                # promote .rig/out/actual -> rig/baselines
 
@@ -217,15 +217,20 @@ Universal Invariants (checked automatically on cdp.visit & cdp.check_invariants)
 Visual Diffing & Recording:
   - Baselines: rig/baselines/<flow>/<state>.png
   - Outputs:   .rig/out/actual/*.png, .rig/out/diff/*.png, .rig/out/videos/*, .rig/out/report.json
-  - Filmstrip: .rig/out/diff.html (self-contained HTML showing ONLY changed/failing frames + recorded videos)
+  - Filmstrip: .rig/out/diff.html (self-contained HTML showing Full Suite Reel, per-flow videos, and changed/failing frames)
   - Recording: --record <auto|mp4|gif> (or bare --record, env RIG_RECORD). Zero overhead when unset.
+               Only flows that actually run browser steps (cdp.* / ui.*) are recorded.
                Uses async CDP Page.startScreencast (JPEG quality 75, everyNthFrame 2) with frame deduplication.
                auto selects mp4 when ffmpeg is on PATH (piped via stdin, -preset ultrafast, no temp files),
                otherwise pure-Go GIF (downscaled <=640px).
+  - Stitching: Enabled by default with --record (disable via --no-stitch).
+               Combines all recorded flows in deterministic sorted order (flow, then actor) into
+               .rig/out/videos/suite.<ext> on a uniform dark-slate canvas (1280x800 MP4 / 640x400 GIF)
+               with centered aspect-preserving letterboxing and a ~500ms pure-Go title slate per flow.
   - Slow-mo:   --slowmo <ms> (default 0) adds an optional delay after each UI/CDP step.
 
 Commands:
-  rig run [--record auto|mp4|gif] [--slowmo <ms>]
+  rig run [--record auto|mp4|gif] [--no-stitch] [--slowmo <ms>]
   rig diff [--open]        # summarize diffs (or open .rig/out/diff.html)
   rig bless [filter]       # copy .rig/out/actual/*.png -> rig/baselines/
 

@@ -59,6 +59,7 @@ type RunReport struct {
 	InvariantErrs int           `json:"invariant_errors"`
 	FilmstripPath string        `json:"filmstrip_path,omitempty"`
 	Frames        []FrameResult `json:"frames"`
+	SuiteVideo    *VideoResult  `json:"suite_video,omitempty"`
 	Videos        []VideoResult `json:"videos,omitempty"`
 }
 
@@ -67,9 +68,10 @@ type Store struct {
 	BaselinesDir string
 	OutDir       string
 
-	mu     sync.Mutex
-	frames []FrameResult
-	videos []VideoResult
+	mu         sync.Mutex
+	frames     []FrameResult
+	videos     []VideoResult
+	suiteVideo *VideoResult
 }
 
 // NewStore creates a Store with default directories when empty.
@@ -159,6 +161,14 @@ func (s *Store) RecordVideo(v VideoResult) {
 	s.mu.Unlock()
 }
 
+// SetSuiteVideo stores metadata for the stitched full-suite reel.
+func (s *Store) SetSuiteVideo(v VideoResult) {
+	s.mu.Lock()
+	cp := v
+	s.suiteVideo = &cp
+	s.mu.Unlock()
+}
+
 // BuildReport creates a sorted RunReport from all recorded frames and videos.
 func (s *Store) BuildReport() *RunReport {
 	s.mu.Lock()
@@ -166,6 +176,11 @@ func (s *Store) BuildReport() *RunReport {
 	copy(frames, s.frames)
 	videos := make([]VideoResult, len(s.videos))
 	copy(videos, s.videos)
+	var suiteVideo *VideoResult
+	if s.suiteVideo != nil {
+		cp := *s.suiteVideo
+		suiteVideo = &cp
+	}
 	s.mu.Unlock()
 
 	sort.Slice(frames, func(i, j int) bool {
@@ -190,6 +205,7 @@ func (s *Store) BuildReport() *RunReport {
 		OutDir:       s.OutDir,
 		TotalFrames:  len(frames),
 		Frames:       frames,
+		SuiteVideo:   suiteVideo,
 		Videos:       videos,
 	}
 	for _, f := range frames {

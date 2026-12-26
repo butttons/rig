@@ -181,3 +181,106 @@ func TestEncodeMP4(t *testing.T) {
 		t.Fatalf("expected error for empty frames")
 	}
 }
+
+func TestStitchGIFMixedViewports(t *testing.T) {
+	tmp := t.TempDir()
+	t0 := time.Now()
+	desktop := makeJPEG(t, 1280, 800, color.RGBA{R: 30, G: 120, B: 220, A: 255})
+	mobile := makeJPEG(t, 390, 844, color.RGBA{R: 220, G: 90, B: 40, A: 255})
+
+	// Intentionally pass out of sorted order to verify deterministic sorting (flow, actor).
+	segments := []Segment{
+		{
+			Flow:   "mobile-checkout",
+			Actor:  "guest",
+			Passed: false,
+			Frames: []Frame{{Data: mobile, Timestamp: t0}, {Data: mobile, Timestamp: t0.Add(100 * time.Millisecond)}},
+		},
+		{
+			Flow:   "desktop-login",
+			Actor:  "admin",
+			Passed: true,
+			Frames: []Frame{{Data: desktop, Timestamp: t0}},
+		},
+		{
+			Flow:   "empty-flow",
+			Actor:  "none",
+			Passed: true,
+			Frames: nil,
+		},
+	}
+
+	outPath := filepath.Join(tmp, "videos", "suite.gif")
+	stats, err := StitchGIF(segments, outPath)
+	if err != nil {
+		t.Fatalf("StitchGIF: %v", err)
+	}
+	// 2 non-empty segments * (1 slate + 1 dedup frame) = 4 frames.
+	if stats.Frames != 4 || stats.DurationMS <= 0 {
+		t.Fatalf("unexpected StitchGIF stats: %+v", stats)
+	}
+
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read suite.gif: %v", err)
+	}
+	anim, err := gif.DecodeAll(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("decode suite.gif: %v", err)
+	}
+	if anim.Config.Width != SuiteGIFWidth || anim.Config.Height != SuiteGIFHeight {
+		t.Fatalf("expected uniform %dx%d canvas, got %dx%d", SuiteGIFWidth, SuiteGIFHeight, anim.Config.Width, anim.Config.Height)
+	}
+	if len(anim.Image) != 4 {
+		t.Fatalf("expected 4 frames (2 slates + 2 content), got %d", len(anim.Image))
+	}
+
+	// Empty error
+	if _, err := StitchGIF(nil, filepath.Join(tmp, "empty-suite.gif")); err == nil {
+		t.Fatalf("expected error for empty segments")
+	}
+}
+
+func TestStitchMP4MixedViewports(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed on PATH")
+	}
+	tmp := t.TempDir()
+	t0 := time.Now()
+	desktop := makeJPEG(t, 1280, 800, color.RGBA{R: 30, G: 120, B: 220, A: 255})
+	mobile := makeJPEG(t, 390, 844, color.RGBA{R: 220, G: 90, B: 40, A: 255})
+
+	segments := []Segment{
+		{
+			Flow:   "mobile-checkout",
+			Actor:  "guest",
+			Passed: false,
+			Frames: []Frame{{Data: mobile, Timestamp: t0}, {Data: desktop, Timestamp: t0.Add(200 * time.Millisecond)}},
+		},
+		{
+			Flow:   "desktop-login",
+			Actor:  "admin",
+			Passed: true,
+			Frames: []Frame{{Data: desktop, Timestamp: t0}},
+		},
+	}
+
+	outPath := filepath.Join(tmp, "videos", "suite.mp4")
+	stats, err := StitchMP4(segments, outPath)
+	if err != nil {
+		t.Fatalf("StitchMP4: %v", err)
+	}
+	// 2 slates * 4 frames + 1 desktop frame + 2 mobile/desktop frames = 11 frames.
+	if stats.Frames != 11 || stats.DurationMS <= 0 {
+		t.Fatalf("unexpected StitchMP4 stats: %+v", stats)
+	}
+	info, err := os.Stat(outPath)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty suite.mp4, err=%v", err)
+	}
+
+	// Empty error
+	if _, err := StitchMP4(nil, filepath.Join(tmp, "empty-suite.mp4")); err == nil {
+		t.Fatalf("expected error for empty segments")
+	}
+}

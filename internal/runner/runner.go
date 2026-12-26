@@ -40,6 +40,7 @@ type Options struct {
 	Concurrency  int
 	BaseDir      string // optional config directory for resolving relative paths (e.g. cdp.upload_file)
 	RecordFormat string // "", "auto", "mp4", or "gif"
+	NoStitch     bool   // disable automatic stitched suite.<ext> reel when recording
 	SlowMoMS     int    // optional per-UI-step delay in milliseconds (default 0)
 	Client       *http.Client
 }
@@ -196,6 +197,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	var encodeWG sync.WaitGroup
+	var segMu sync.Mutex
+	var recordedSegments []video.Segment
+	onSegment := func(seg video.Segment) {
+		segMu.Lock()
+		recordedSegments = append(recordedSegments, seg)
+		segMu.Unlock()
+	}
 
 	workerCount := concurrency
 	if workerCount > len(items) {
@@ -267,7 +275,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			localSim = ws.eng
 			runCfg = ws.cfg
 		}
-		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, recordFormat, opts.SlowMoMS, &encodeWG, items[idx])
+		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, recordFormat, opts.SlowMoMS, &encodeWG, onSegment, items[idx])
 	}
 
 	var parallelIndices []int
@@ -316,6 +324,35 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	wg.Wait()
 	encodeWG.Wait()
 
+	if recordFormat != "" && !opts.NoStitch && len(recordedSegments) > 0 {
+		outDir := visual.DefaultOutDir
+		if visStore != nil && visStore.OutDir != "" {
+			outDir = visStore.OutDir
+		}
+		suitePath := filepath.Join(outDir, "videos", "suite."+recordFormat)
+		var stats video.StitchStats
+		var stitchErr error
+		if recordFormat == "mp4" {
+			stats, stitchErr = video.StitchMP4(recordedSegments, suitePath)
+		} else {
+			stats, stitchErr = video.StitchGIF(recordedSegments, suitePath)
+		}
+		if stitchErr == nil && visStore != nil {
+			var size int64
+			if info, statErr := os.Stat(suitePath); statErr == nil {
+				size = info.Size()
+			}
+			visStore.SetSuiteVideo(visual.VideoResult{
+				Flow:       "suite",
+				Format:     recordFormat,
+				Path:       suitePath,
+				Frames:     stats.Frames,
+				DurationMS: stats.DurationMS,
+				Bytes:      size,
+			})
+		}
+	}
+
 	rep := &Report{
 		Total:      len(results),
 		DurationMS: time.Since(start).Milliseconds(),
@@ -323,7 +360,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	if visStore != nil {
 		vr := visStore.BuildReport()
-		if vr.TotalFrames > 0 || len(vr.Videos) > 0 {
+		if vr.TotalFrames > 0 || len(vr.Videos) > 0 || vr.SuiteVideo != nil {
 			_ = visStore.SaveReport(vr)
 			rep.Visual = vr
 		}
@@ -386,7 +423,7 @@ func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilt
 	return items
 }
 
-func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir, recordFormat string, slowMoMS int, encodeWG *sync.WaitGroup, item workItem) CaseResult {
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir, recordFormat string, slowMoMS int, encodeWG *sync.WaitGroup, onSegment func(video.Segment), item workItem) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		FlowID: item.flow.ID,
@@ -415,12 +452,23 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 
 	var ui driver.UIDriver
 	var cdpPage *cdp.Page
+	canRecord := recordFormat != "" && flowHasBrowserStep(item.flow)
+	ranBrowserStep := false
 	defer func() {
-		if cdpPage != nil && recordFormat != "" {
+		if cdpPage != nil && canRecord {
 			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			frames, _ := cdpPage.StopRecording(stopCtx)
 			cancel()
-			if len(frames) > 0 && encodeWG != nil {
+			if ranBrowserStep && len(frames) > 0 && encodeWG != nil {
+				dedup := video.Deduplicate(frames)
+				if onSegment != nil && len(dedup) > 0 {
+					onSegment(video.Segment{
+						Flow:   item.flow.ID,
+						Actor:  item.actorName,
+						Passed: res.Passed,
+						Frames: dedup,
+					})
+				}
 				outDir := visual.DefaultOutDir
 				if visStore != nil && visStore.OutDir != "" {
 					outDir = visStore.OutDir
@@ -455,7 +503,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 							Actor:      actorName,
 							Format:     fmtName,
 							Path:       outPath,
-							Frames:     len(video.Deduplicate(frames)),
+							Frames:     len(dedup),
 							DurationMS: video.DurationMS(frames),
 							Bytes:      size,
 						})
@@ -508,12 +556,15 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
 					break
 				}
-				if recordFormat != "" {
+				if canRecord {
 					_ = pg.StartRecording(ctx)
 				}
 				cdpPage = pg
 				ui = pg
 			}
+		}
+		if cdpPage != nil && isBrowserStep(step.Kind) {
+			ranBrowserStep = true
 		}
 		if err := execStep(ctx, cfg, client, localSim, simBaseURL, simNamespace, ui, visStore, item.flow.ID, item.flow.SourceDir, baseDir, item.actorName, actorCopy, step); err != nil {
 			res.Passed = false
@@ -941,6 +992,22 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 
 func isUIStep(kind string) bool {
 	return strings.HasPrefix(kind, "cdp.") || strings.HasPrefix(kind, "mote.") || strings.HasPrefix(kind, "ui.")
+}
+
+func isBrowserStep(kind string) bool {
+	return strings.HasPrefix(kind, "cdp.") || strings.HasPrefix(kind, "ui.")
+}
+
+func flowHasBrowserStep(fl *config.Flow) bool {
+	if fl == nil {
+		return false
+	}
+	for _, st := range fl.Steps {
+		if isBrowserStep(st.Kind) {
+			return true
+		}
+	}
+	return false
 }
 
 func requireBrowserDriver(ui driver.UIDriver, kind string) (driver.BrowserDriver, error) {

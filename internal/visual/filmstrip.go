@@ -144,6 +144,10 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
     margin: 4px 0;
   }
   .inv-rule { color: #ff6b63; font-weight: 700; }
+  .suite-reel { margin-bottom: 24px; }
+  .suite-reel h2 { margin: 0 0 12px; font-size: 16px; font-weight: 650; color: var(--text); }
+  .suite-reel .video-card { border-color: #3b4457; }
+  .suite-reel .video-media video, .suite-reel .video-media img { max-height: 640px; object-fit: contain; margin: 0 auto; }
   .videos { margin-bottom: 24px; }
   .videos h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; color: var(--text); }
   .video-grid {
@@ -182,6 +186,22 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
   </div>
 </header>
 `)
+
+	if rep.SuiteVideo != nil && rep.SuiteVideo.Path != "" {
+		sv := rep.SuiteVideo
+		relPath := videoRelPath(outDir, sv.Path)
+		escapedSrc := html.EscapeString(relPath)
+		b.WriteString(`<section class="suite-reel"><h2>Full Suite Reel</h2><div class="video-card">`)
+		fmt.Fprintf(&b, `<div class="video-head"><span class="frame-title">suite</span><span class="video-meta">%s &middot; %d frames &middot; %dms &middot; %.1f KB</span></div>`,
+			html.EscapeString(strings.ToUpper(sv.Format)), sv.Frames, sv.DurationMS, float64(sv.Bytes)/1024.0)
+		b.WriteString(`<div class="video-media">`)
+		if strings.EqualFold(filepath.Ext(sv.Path), ".mp4") || strings.EqualFold(sv.Format, "mp4") {
+			fmt.Fprintf(&b, `<video controls autoplay loop muted playsinline src="%s"></video>`, escapedSrc)
+		} else {
+			fmt.Fprintf(&b, `<img src="%s" alt="Full Suite Reel">`, escapedSrc)
+		}
+		b.WriteString(`</div></div></section>`)
+	}
 
 	if len(rep.Videos) > 0 {
 		b.WriteString(`<section class="videos"><h2>Recorded Flows</h2><div class="video-grid">`)

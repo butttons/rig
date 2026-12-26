@@ -20,7 +20,7 @@ Repository guide for AI coding agents and contributors working in `rig`.
 | `packs/` | Embedded declarative `.jsonc` packs (`stripe`, `resend`, `meta-graph`, `cf-analytics-engine`) loaded via `//go:embed`. |
 | `internal/runner` | Parallel `actors x flows` matrix runner with `<1ms` snapshot/restore isolation, `serial` flow support, `http`/`mcp`/`parity`/`cdp`/`sim.*` steps, and root-cause clustering. |
 | `internal/cdp` | Raw Go CDP client over RFC 6455 WebSocket, Chrome/Chromium discovery (`RIG_CHROME_BIN`), incognito `BrowserContext` pool, async screencast capture, and universal invariants. |
-| `internal/video` | Zero-overhead video/GIF encoding: `ffmpeg` stdin MJPEG-to-MP4 pipe (`-preset ultrafast`, `+faststart`) and pure-Go `image/gif` encoder with frame deduplication. |
+| `internal/video` | Zero-overhead video/GIF encoding and suite stitching: `ffmpeg` stdin MJPEG-to-MP4 pipe (`-preset ultrafast`, `+faststart`), pure-Go `image/gif` encoder, mixed-viewport letterboxing, and built-in 5x7 title slates. |
 | `internal/driver` | Shared `UIDriver`, `BrowserDriver`, and `MobileDriver` interfaces decoupling `internal/runner` from browser and mobile backends. |
 | `internal/mote` | Optional iOS/Android `MobileDriver` wrapping the `mote` CLI (`RIG_MOTE_BIN`) with `swipe`, `scroll`, `wait_for`, `dismiss_alert`, `button`, and `status_bar`. |
 | `internal/visual` | Row-accelerated PNG diffing with `mask_regions`, baseline store, and self-contained `.rig/out/diff.html` filmstrip builder. |

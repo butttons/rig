@@ -201,6 +201,15 @@ func TestFilmstripVideos(t *testing.T) {
 		DurationMS: 620,
 		Bytes:      18432,
 	})
+	suitePath := filepath.Join(outDir, "videos", "suite.mp4")
+	store.SetSuiteVideo(VideoResult{
+		Flow:       "suite",
+		Format:     "mp4",
+		Path:       suitePath,
+		Frames:     28,
+		DurationMS: 2470,
+		Bytes:      65536,
+	})
 
 	rep := store.BuildReport()
 	if err := store.SaveReport(rep); err != nil {
@@ -212,6 +221,14 @@ func TestFilmstripVideos(t *testing.T) {
 		t.Fatalf("read diff.html: %v", err)
 	}
 	htmlStr := string(htmlBytes)
+	suiteIdx := strings.Index(htmlStr, "Full Suite Reel")
+	flowsIdx := strings.Index(htmlStr, "Recorded Flows")
+	if suiteIdx == -1 || flowsIdx == -1 || suiteIdx > flowsIdx {
+		t.Fatalf("expected Full Suite Reel above Recorded Flows in diff.html")
+	}
+	if !strings.Contains(htmlStr, `<video controls autoplay loop muted playsinline src="videos/suite.mp4"></video>`) {
+		t.Fatalf("expected embedded <video> tag for suite.mp4, got:\n%s", htmlStr)
+	}
 	if !strings.Contains(htmlStr, `<video controls autoplay loop muted playsinline src="videos/login--admin.mp4"></video>`) {
 		t.Fatalf("expected embedded <video> tag for mp4, got:\n%s", htmlStr)
 	}
@@ -222,6 +239,9 @@ func TestFilmstripVideos(t *testing.T) {
 	loaded, err := LoadReport(outDir)
 	if err != nil {
 		t.Fatalf("LoadReport: %v", err)
+	}
+	if loaded.SuiteVideo == nil || loaded.SuiteVideo.Flow != "suite" || loaded.SuiteVideo.Frames != 28 {
+		t.Fatalf("expected suite_video in report.json, got %+v", loaded.SuiteVideo)
 	}
 	if len(loaded.Videos) != 2 {
 		t.Fatalf("expected 2 videos in report.json, got %+v", loaded.Videos)
