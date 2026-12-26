@@ -39,9 +39,10 @@ type Options struct {
 	ActorFilter  string
 	Concurrency  int
 	BaseDir      string // optional config directory for resolving relative paths (e.g. cdp.upload_file)
-	RecordFormat string // "", "auto", "mp4", or "gif"
-	NoStitch     bool   // disable automatic stitched suite.<ext> reel when recording
-	SlowMoMS     int    // optional per-UI-step delay in milliseconds (default 0)
+	RecordFormat  string // "", "auto", "mp4", or "gif"
+	NoStitch      bool   // disable automatic stitched suite.<ext> reel when recording
+	PerFlowVideos bool   // also encode individual per-flow <flow>--<actor>.<ext> clips (default false when stitching)
+	SlowMoMS      int    // optional per-UI-step delay in milliseconds (default 0)
 	Client       *http.Client
 }
 
@@ -196,13 +197,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		visStore = visual.NewStore("", "")
 	}
 
+	writePerFlow := opts.PerFlowVideos || opts.NoStitch
 	var encodeWG sync.WaitGroup
 	var segMu sync.Mutex
 	var recordedSegments []video.Segment
-	onSegment := func(seg video.Segment) {
-		segMu.Lock()
-		recordedSegments = append(recordedSegments, seg)
-		segMu.Unlock()
+	var onSegment func(video.Segment)
+	if !opts.NoStitch {
+		onSegment = func(seg video.Segment) {
+			segMu.Lock()
+			recordedSegments = append(recordedSegments, seg)
+			segMu.Unlock()
+		}
 	}
 
 	workerCount := concurrency
@@ -275,7 +280,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			localSim = ws.eng
 			runCfg = ws.cfg
 		}
-		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, recordFormat, opts.SlowMoMS, &encodeWG, onSegment, items[idx])
+		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, recordFormat, writePerFlow, opts.SlowMoMS, &encodeWG, onSegment, items[idx])
 	}
 
 	var parallelIndices []int
@@ -436,7 +441,7 @@ func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilt
 	return items
 }
 
-func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir, recordFormat string, slowMoMS int, encodeWG *sync.WaitGroup, onSegment func(video.Segment), item workItem) CaseResult {
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir, recordFormat string, writePerFlow bool, slowMoMS int, encodeWG *sync.WaitGroup, onSegment func(video.Segment), item workItem) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		FlowID: item.flow.ID,
@@ -472,7 +477,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			frames, _ := cdpPage.StopRecording(stopCtx)
 			cancel()
-			if ranBrowserStep && len(frames) > 0 && encodeWG != nil {
+			if ranBrowserStep && len(frames) > 0 {
 				dedup := video.Deduplicate(frames)
 				durMS := video.DurationMS(frames)
 				passed := res.Passed
@@ -485,47 +490,60 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 						Frames:     dedup,
 					})
 				}
-				outDir := visual.DefaultOutDir
-				if visStore != nil && visStore.OutDir != "" {
-					outDir = visStore.OutDir
-				}
-				safeFlow := visual.SanitizeSegment(item.flow.ID)
-				safeActor := visual.SanitizeSegment(item.actorName)
-				fileName := fmt.Sprintf("%s--%s.%s", safeFlow, safeActor, recordFormat)
-				outPath := filepath.Join(outDir, "videos", fileName)
-				flowID := item.flow.ID
-				actorName := item.actorName
-				fmtName := recordFormat
-				store := visStore
-				encodeWG.Add(1)
-				go func() {
-					defer encodeWG.Done()
-					var encErr error
-					if fmtName == "mp4" {
-						encErr = video.EncodeMP4(frames, outPath)
-					} else {
-						encErr = video.EncodeGIF(frames, outPath)
-					}
-					if encErr != nil {
-						return
-					}
-					var size int64
-					if info, err := os.Stat(outPath); err == nil {
-						size = info.Size()
-					}
-					if store != nil {
-						store.RecordVideo(visual.VideoResult{
-							Flow:       flowID,
-							Actor:      actorName,
-							Format:     fmtName,
-							Path:       outPath,
+				if !writePerFlow {
+					if visStore != nil {
+						visStore.RecordVideo(visual.VideoResult{
+							Flow:       item.flow.ID,
+							Actor:      item.actorName,
+							Format:     recordFormat,
 							Frames:     len(dedup),
 							DurationMS: durMS,
-							Bytes:      size,
 							Passed:     passed,
 						})
 					}
-				}()
+				} else if encodeWG != nil {
+					outDir := visual.DefaultOutDir
+					if visStore != nil && visStore.OutDir != "" {
+						outDir = visStore.OutDir
+					}
+					safeFlow := visual.SanitizeSegment(item.flow.ID)
+					safeActor := visual.SanitizeSegment(item.actorName)
+					fileName := fmt.Sprintf("%s--%s.%s", safeFlow, safeActor, recordFormat)
+					outPath := filepath.Join(outDir, "videos", fileName)
+					flowID := item.flow.ID
+					actorName := item.actorName
+					fmtName := recordFormat
+					store := visStore
+					encodeWG.Add(1)
+					go func() {
+						defer encodeWG.Done()
+						var encErr error
+						if fmtName == "mp4" {
+							encErr = video.EncodeMP4(frames, outPath)
+						} else {
+							encErr = video.EncodeGIF(frames, outPath)
+						}
+						if encErr != nil {
+							return
+						}
+						var size int64
+						if info, err := os.Stat(outPath); err == nil {
+							size = info.Size()
+						}
+						if store != nil {
+							store.RecordVideo(visual.VideoResult{
+								Flow:       flowID,
+								Actor:      actorName,
+								Format:     fmtName,
+								Path:       outPath,
+								Frames:     len(dedup),
+								DurationMS: durMS,
+								Bytes:      size,
+								Passed:     passed,
+							})
+						}
+					}()
+				}
 			}
 		}
 		if ui != nil {

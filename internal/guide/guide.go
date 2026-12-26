@@ -221,16 +221,18 @@ Visual Diffing & Recording:
   - Recording: --record <auto|mp4|gif> (or bare --record, env RIG_RECORD). Zero overhead when unset.
                Only flows that actually run browser steps (cdp.* / ui.*) are recorded.
                Uses async CDP Page.startScreencast (JPEG quality 75, everyNthFrame 2) with frame deduplication.
-               auto selects mp4 when ffmpeg is on PATH (piped via stdin, -preset ultrafast, no temp files),
-               otherwise pure-Go GIF (downscaled <=640px).
-  - Stitching: Enabled by default with --record (disable via --no-stitch).
+               auto selects mp4 when ffmpeg is on PATH (piped via stdin, h264_videotoolbox on macOS with
+               automatic libx264 ultrafast fallback, no temp files), otherwise pure-Go GIF (downscaled <=640px).
+  - Stitching: Enabled by default with --record (single suite.<ext> encode, no N+1 per-flow encodes).
+               Pass --per-flow-videos to also emit individual .rig/out/videos/<flow>--<actor>.<ext> clips,
+               or --no-stitch to emit per-flow clips without stitching.
                Combines all recorded flows in deterministic sorted order (flow, then actor) into
                .rig/out/videos/suite.<ext> on a uniform dark-slate canvas (1280x800 MP4 / 640x400 GIF)
                with centered aspect-preserving letterboxing and a ~500ms pure-Go title slate per flow.
   - Slow-mo:   --slowmo <ms> (default 0) adds an optional delay after each UI/CDP step.
 
 Commands:
-  rig run [--record auto|mp4|gif] [--no-stitch] [--slowmo <ms>]
+  rig run [--record auto|mp4|gif] [--no-stitch] [--per-flow-videos] [--slowmo <ms>]
   rig diff [--open]        # summarize diffs (or open .rig/out/diff.html)
   rig bless [filter]       # copy .rig/out/actual/*.png -> rig/baselines/
 

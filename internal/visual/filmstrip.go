@@ -177,6 +177,9 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
     gap: 8px;
     align-items: stretch;
   }
+  .chapters li.no-clip {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .chapter {
     appearance: none;
     border: 1px solid transparent;
@@ -442,13 +445,25 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
 					failTag = `<span class="tag-fail">FAIL</span>`
 				}
 				escapedFlow := html.EscapeString(v.Flow)
+				hasClip := v.Path != ""
+				liClass := ""
+				if !hasClip {
+					liClass = ` class="no-clip"`
+				}
+				clipAnchor := ""
+				if hasClip {
+					clipAnchor = fmt.Sprintf(`<a class="clip" href="#%s" title="Jump to clip">&#8595;</a>`, clipID)
+				}
 				if isMP4 {
 					startSec := float64(v.StartMS) / 1000.0
-					fmt.Fprintf(&b, `<li><button type="button" class="%s" data-start="%.3f"%s><span class="dot"></span><span class="ts">%s</span><span class="name">%s</span>%s<span class="dur">%s</span></button><a class="clip" href="#%s" title="Jump to clip">&#8595;</a></li>`,
-						cls, startSec, ariaCurrentAttr(i == 0), ts, escapedFlow, failTag, dur, clipID)
+					fmt.Fprintf(&b, `<li%s><button type="button" class="%s" data-start="%.3f"%s><span class="dot"></span><span class="ts">%s</span><span class="name">%s</span>%s<span class="dur">%s</span></button>%s</li>`,
+						liClass, cls, startSec, ariaCurrentAttr(i == 0), ts, escapedFlow, failTag, dur, clipAnchor)
+				} else if hasClip {
+					fmt.Fprintf(&b, `<li><a class="%s" href="#%s"><span class="dot"></span><span class="ts">%s</span><span class="name">%s</span>%s<span class="dur">%s</span></a>%s</li>`,
+						cls, clipID, ts, escapedFlow, failTag, dur, clipAnchor)
 				} else {
-					fmt.Fprintf(&b, `<li><a class="%s" href="#%s"><span class="dot"></span><span class="ts">%s</span><span class="name">%s</span>%s<span class="dur">%s</span></a><a class="clip" href="#%s" title="Jump to clip">&#8595;</a></li>`,
-						cls, clipID, ts, escapedFlow, failTag, dur, clipID)
+					fmt.Fprintf(&b, `<li class="no-clip"><div class="%s"><span class="dot"></span><span class="ts">%s</span><span class="name">%s</span>%s<span class="dur">%s</span></div></li>`,
+						cls, ts, escapedFlow, failTag, dur)
 				}
 			}
 			b.WriteString(`</ol>`)
@@ -512,10 +527,20 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
 		}
 	}
 
-	// Section 3: Recorded flows
-	if len(rep.Videos) > 0 {
+	// Section 3: Recorded flows (only when per-flow clip files were written)
+	hasPerFlowClips := false
+	for _, v := range rep.Videos {
+		if v.Path != "" {
+			hasPerFlowClips = true
+			break
+		}
+	}
+	if hasPerFlowClips {
 		b.WriteString(`<h2>Recorded flows</h2><div class="video-grid">`)
 		for i, v := range rep.Videos {
+			if v.Path == "" {
+				continue
+			}
 			clipID := fmt.Sprintf("clip-%d", i+1)
 			title := html.EscapeString(v.Flow)
 			if v.Actor != "" {

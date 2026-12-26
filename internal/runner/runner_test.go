@@ -511,3 +511,43 @@ esac
 		}
 	}
 }
+
+func TestHTTPOnlyFlowNotRecorded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Surfaces = map[string]config.SurfaceConfig{
+		"api": {Kind: "http", BaseURL: srv.URL},
+	}
+	cfg.Actors = map[string]config.ActorConfig{
+		"default": {},
+	}
+	flow := &config.Flow{
+		ID: "http.only",
+		Steps: []config.StepSpec{
+			{Name: "ping", Kind: "http", Surface: "api", Method: "GET", Path: "/ping"},
+		},
+	}
+
+	visStore := visual.NewStore(filepath.Join(tmp, "baselines"), filepath.Join(tmp, "out"))
+	rep, err := runner.Run(context.Background(), runner.Options{
+		Config:       cfg,
+		Flows:        []*config.Flow{flow},
+		Visual:       visStore,
+		RecordFormat: "gif",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Passed != 1 || rep.Failed != 0 {
+		t.Fatalf("expected 1 pass, got %+v", rep)
+	}
+	if rep.Visual != nil && (len(rep.Visual.Videos) > 0 || rep.Visual.SuiteVideo != nil) {
+		t.Fatalf("expected no video metadata for HTTP-only flow, got %+v", rep.Visual)
+	}
+}

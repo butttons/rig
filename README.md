@@ -130,8 +130,9 @@ Common flags:
 - `--listen <addr>` — Simulator listen address (for `rig sim`)
 - `--packs-dir <dir>` — Local override packs directory (for `rig sim`)
 - `--flow <id>` / `--actor <name>` / `--concurrency <n>` — Filter or tune `rig run`
-- `--record <auto|mp4|gif>` — Record browser flows (`cdp.*` / `ui.*`) via async screencast to `.rig/out/videos/` and stitch a combined `suite.<ext>` reel (bare `--record` = `auto`; env `RIG_RECORD`; zero overhead when unset)
-- `--no-stitch` — Disable automatic stitched `suite.<ext>` reel when `--record` is enabled
+- `--record <auto|mp4|gif>` — Record browser flows (`cdp.*` / `ui.*`) via async screencast into a single stitched `.rig/out/videos/suite.<ext>` reel (bare `--record` = `auto`; env `RIG_RECORD`; zero overhead when unset)
+- `--per-flow-videos` — Also encode individual `.rig/out/videos/<flow>--<actor>.<ext>` clips when stitching (default: `false`)
+- `--no-stitch` — Disable automatic stitched `suite.<ext>` reel when `--record` is enabled (emits per-flow clips instead)
 - `--slowmo <ms>` — Optional per-step delay for UI/CDP steps during `rig run` (default: `0`)
 - `--dir <dir>` / `--open` — Visual output directory (default `.rig/out`) and open `diff.html` (`rig diff`)
 - `--out <dir>` / `--baselines <dir>` — Source and destination directories (`rig bless`)
@@ -177,7 +178,7 @@ Use `X-Rig-Namespace: <ns>` to isolate simulator state, faults, and ledger per n
 | `packs/` | Embedded declarative `.jsonc` packs (`stripe`, `resend`, `meta-graph`, `cf-analytics-engine`) |
 | `internal/runner` | Parallel `actors x flows` matrix runner with `<1ms` snapshot/restore isolation, `http`/`mcp`/`parity`/`cdp`/`sim.*` steps, and root-cause clustering |
 | `internal/cdp` | Raw Go CDP client over RFC 6455 WebSocket with incognito `BrowserContext` isolation, async screencast recording, and Chrome discovery (`RIG_CHROME_BIN`) |
-| `internal/video` | Zero-temp-file MJPEG-to-MP4 (`ffmpeg` stdin pipe, `-preset ultrafast`), pure-Go animated GIF encoder, and mixed-viewport suite reel stitching with built-in 5x7 title slates |
+| `internal/video` | Zero-temp-file MJPEG-to-MP4 (`ffmpeg` stdin pipe, `h264_videotoolbox` on macOS with `libx264 -preset ultrafast` fallback), pure-Go animated GIF encoder, parallel frame prep, cached title slates, and mixed-viewport suite reel stitching |
 | `internal/driver` | Shared `UIDriver` interface implemented by `internal/cdp` and `internal/mote` |
 | `internal/mote` | Optional mobile simulator driver shelling out to `mote` (`RIG_MOTE_BIN`) for iOS & Android |
 | `internal/visual` | PNG diffing, baseline store, and self-contained `.rig/out/diff.html` filmstrip generator |

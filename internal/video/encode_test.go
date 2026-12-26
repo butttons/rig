@@ -295,3 +295,68 @@ func TestStitchMP4MixedViewports(t *testing.T) {
 		t.Fatalf("expected error for empty segments")
 	}
 }
+
+func TestVideoCodecArgs(t *testing.T) {
+	vt := videoCodecArgs(true)
+	vtJoined := ""
+	for _, a := range vt {
+		vtJoined += a + " "
+	}
+	for _, want := range []string{"-c:v h264_videotoolbox", "-b:v 4M", "-pix_fmt yuv420p", "-movflags +faststart"} {
+		if !bytes.Contains([]byte(vtJoined), []byte(want)) {
+			t.Fatalf("expected %q in VideoToolbox args, got %v", want, vt)
+		}
+	}
+
+	sw := videoCodecArgs(false)
+	swJoined := ""
+	for _, a := range sw {
+		swJoined += a + " "
+	}
+	for _, want := range []string{"-c:v libx264", "-preset ultrafast", "-tune fastdecode", "-threads 0", "-pix_fmt yuv420p", "-movflags +faststart"} {
+		if !bytes.Contains([]byte(swJoined), []byte(want)) {
+			t.Fatalf("expected %q in libx264 args, got %v", want, sw)
+		}
+	}
+}
+
+func TestStitchMP4ParallelMultipleSegments(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed on PATH")
+	}
+	tmp := t.TempDir()
+	t0 := time.Now()
+	desktop := makeJPEG(t, 1280, 800, color.RGBA{R: 30, G: 120, B: 220, A: 255})
+	mobile := makeJPEG(t, 390, 844, color.RGBA{R: 220, G: 90, B: 40, A: 255})
+
+	segments := []Segment{
+		{Flow: "flow-d", Actor: "a", Passed: true, Frames: []Frame{{Data: mobile, Timestamp: t0}}},
+		{Flow: "flow-b", Actor: "a", Passed: false, Frames: []Frame{{Data: desktop, Timestamp: t0}}},
+		{Flow: "flow-a", Actor: "a", Passed: true, Frames: []Frame{{Data: mobile, Timestamp: t0}}},
+		{Flow: "flow-c", Actor: "a", Passed: true, Frames: []Frame{{Data: desktop, Timestamp: t0}}},
+	}
+
+	outPath := filepath.Join(tmp, "videos", "suite-parallel.mp4")
+	stats, err := StitchMP4(segments, outPath)
+	if err != nil {
+		t.Fatalf("StitchMP4 parallel: %v", err)
+	}
+	// 4 segments * (4 slate + 1 content) = 20 frames.
+	if stats.Frames != 20 {
+		t.Fatalf("expected 20 frames, got %d", stats.Frames)
+	}
+	if len(stats.Timings) != 4 {
+		t.Fatalf("expected 4 timings, got %d", len(stats.Timings))
+	}
+	wantOrder := []string{"flow-a", "flow-b", "flow-c", "flow-d"}
+	for i, want := range wantOrder {
+		wantStart := int64(i * 625) // 5 frames @ 8fps = 625ms each
+		if stats.Timings[i].Flow != want || stats.Timings[i].StartMS != wantStart {
+			t.Fatalf("timing[%d] = %+v, want flow=%s start_ms=%d", i, stats.Timings[i], want, wantStart)
+		}
+	}
+	info, err := os.Stat(outPath)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty suite-parallel.mp4, err=%v", err)
+	}
+}

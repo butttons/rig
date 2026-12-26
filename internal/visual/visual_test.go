@@ -266,3 +266,77 @@ func TestFilmstripVideos(t *testing.T) {
 		t.Fatalf("expected sorted videos in report.json, got %+v", loaded.Videos)
 	}
 }
+
+func TestFilmstripSuiteOnlyWithoutPerFlowClips(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "baselines")
+	outDir := filepath.Join(tmp, "out")
+	store := NewStore(baseDir, outDir)
+
+	// Chapter metadata without per-flow clip paths (default suite-only mode).
+	store.RecordVideo(VideoResult{
+		Flow:       "login",
+		Actor:      "admin",
+		Format:     "mp4",
+		Frames:     12,
+		DurationMS: 850,
+		Passed:     true,
+		Width:      1280,
+		Height:     800,
+		StartMS:    0,
+	})
+	store.RecordVideo(VideoResult{
+		Flow:       "signup",
+		Actor:      "guest",
+		Format:     "mp4",
+		Frames:     8,
+		DurationMS: 620,
+		Passed:     false,
+		Width:      390,
+		Height:     844,
+		StartMS:    1350,
+	})
+	store.SetSuiteVideo(VideoResult{
+		Flow:       "suite",
+		Format:     "mp4",
+		Path:       filepath.Join(outDir, "videos", "suite.mp4"),
+		Frames:     28,
+		DurationMS: 2470,
+		Bytes:      65536,
+		Passed:     true,
+	})
+
+	rep := store.BuildReport()
+	if err := store.SaveReport(rep); err != nil {
+		t.Fatalf("SaveReport: %v", err)
+	}
+
+	htmlBytes, err := os.ReadFile(filepath.Join(outDir, "diff.html"))
+	if err != nil {
+		t.Fatalf("read diff.html: %v", err)
+	}
+	htmlStr := string(htmlBytes)
+	if !strings.Contains(htmlStr, `<video id="suite" controls muted playsinline preload="metadata" src="videos/suite.mp4"></video>`) {
+		t.Fatalf("expected embedded suite.mp4 player in diff.html")
+	}
+	if !strings.Contains(htmlStr, `data-start="0.000"`) || !strings.Contains(htmlStr, `data-start="1.350"`) {
+		t.Fatalf("expected seekable chapter buttons in suite-only mode")
+	}
+	if !strings.Contains(htmlStr, `<li class="no-clip">`) {
+		t.Fatalf("expected full-width .no-clip chapter rows when per-flow path is empty")
+	}
+	if strings.Contains(htmlStr, `href="#clip-`) {
+		t.Fatalf("expected no #clip-N jump anchors when per-flow path is empty")
+	}
+	if strings.Contains(htmlStr, `<h2>Recorded flows</h2>`) {
+		t.Fatalf("expected Recorded flows section to be omitted when no per-flow clips exist")
+	}
+
+	loaded, err := LoadReport(outDir)
+	if err != nil {
+		t.Fatalf("LoadReport: %v", err)
+	}
+	if len(loaded.Videos) != 2 || loaded.Videos[0].Path != "" || loaded.Videos[1].Path != "" {
+		t.Fatalf("expected chapter metadata with empty paths in report.json, got %+v", loaded.Videos)
+	}
+}

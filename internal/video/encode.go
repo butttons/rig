@@ -11,8 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -91,6 +93,108 @@ func DurationMS(frames []Frame) int64 {
 	return last.Sub(first).Milliseconds()
 }
 
+var (
+	vtOnce      sync.Once
+	vtAvailable bool
+)
+
+// hasVideoToolbox reports whether ffmpeg exposes Apple Silicon hardware H.264
+// encoding (h264_videotoolbox) on macOS. Result is cached via sync.Once.
+func hasVideoToolbox(ffmpegBin string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	vtOnce.Do(func() {
+		out, err := exec.Command(ffmpegBin, "-hide_banner", "-encoders").Output()
+		if err != nil {
+			return
+		}
+		vtAvailable = strings.Contains(string(out), "h264_videotoolbox")
+	})
+	return vtAvailable
+}
+
+// videoCodecArgs returns the H.264 encoder flags for ffmpeg.
+// When useVT is true, Apple VideoToolbox hardware encoding is used; otherwise
+// software libx264 tuned for ultrafast encoding and fast decode is used.
+func videoCodecArgs(useVT bool) []string {
+	if useVT {
+		return []string{
+			"-c:v", "h264_videotoolbox",
+			"-b:v", "4M",
+			"-pix_fmt", "yuv420p",
+			"-movflags", "+faststart",
+		}
+	}
+	return []string{
+		"-c:v", "libx264",
+		"-preset", "ultrafast",
+		"-tune", "fastdecode",
+		"-threads", "0",
+		"-pix_fmt", "yuv420p",
+		"-movflags", "+faststart",
+	}
+}
+
+// runFFmpegPipe invokes ffmpeg with MJPEG image2pipe stdin, trying
+// h264_videotoolbox first on macOS and automatically falling back to libx264
+// if hardware encoding fails.
+func runFFmpegPipe(ffmpegBin string, fps int, vf string, outPath string, writeFrames func(write func([]byte) error) error, opName string) error {
+	runOnce := func(useVT bool) error {
+		args := []string{
+			"-hide_banner",
+			"-loglevel", "error",
+			"-f", "image2pipe",
+			"-vcodec", "mjpeg",
+			"-framerate", strconv.Itoa(fps),
+			"-i", "-",
+		}
+		if vf != "" {
+			args = append(args, "-vf", vf)
+		}
+		args = append(args, videoCodecArgs(useVT)...)
+		args = append(args, "-y", outPath)
+
+		cmd := exec.Command(ffmpegBin, args...)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return fmt.Errorf("%s: stdin pipe: %w", opName, err)
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("%s: start ffmpeg: %w", opName, err)
+		}
+
+		writeErr := writeFrames(func(b []byte) error {
+			_, err := stdin.Write(b)
+			return err
+		})
+		_ = stdin.Close()
+
+		if err := cmd.Wait(); err != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if msg != "" {
+				return fmt.Errorf("%s: ffmpeg failed: %s", opName, msg)
+			}
+			return fmt.Errorf("%s: ffmpeg failed: %w", opName, err)
+		}
+		if writeErr != nil {
+			return fmt.Errorf("%s: write frames: %w", opName, writeErr)
+		}
+		return nil
+	}
+
+	if hasVideoToolbox(ffmpegBin) {
+		if err := runOnce(true); err == nil {
+			return nil
+		}
+		// Automatic fallback to software libx264 on VideoToolbox failure.
+	}
+	return runOnce(false)
+}
+
 // EncodeMP4 pipes deduplicated JPEG frames directly into ffmpeg stdin to produce
 // a fast-start H.264 MP4 without writing temporary frame files to disk.
 func EncodeMP4(frames []Frame, outPath string) error {
@@ -107,60 +211,20 @@ func EncodeMP4(frames []Frame, outPath string) error {
 	}
 
 	fps := computeFPS(dedup)
-
-	args := []string{
-		"-hide_banner",
-		"-loglevel", "error",
-		"-f", "image2pipe",
-		"-vcodec", "mjpeg",
-		"-framerate", strconv.Itoa(fps),
-		"-i", "-",
-		"-c:v", "libx264",
-		"-preset", "ultrafast",
-		"-pix_fmt", "yuv420p",
-		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-		"-movflags", "+faststart",
-		"-y", outPath,
-	}
-
-	cmd := exec.Command(ffmpegBin, args...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return fmt.Errorf("encode mp4: stdin pipe: %w", err)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("encode mp4: start ffmpeg: %w", err)
-	}
-
-	var writeErr error
-	for _, f := range dedup {
-		if _, err := stdin.Write(f.Data); err != nil {
-			writeErr = err
-			break
+	return runFFmpegPipe(ffmpegBin, fps, "scale=trunc(iw/2)*2:trunc(ih/2)*2", outPath, func(write func([]byte) error) error {
+		for _, f := range dedup {
+			if err := write(f.Data); err != nil {
+				return err
+			}
 		}
-	}
-	// Duplicate a single frame so video players always report a valid playable duration.
-	if writeErr == nil && len(dedup) == 1 {
-		if _, err := stdin.Write(dedup[0].Data); err != nil {
-			writeErr = err
+		// Duplicate a single frame so video players always report a valid playable duration.
+		if len(dedup) == 1 {
+			if err := write(dedup[0].Data); err != nil {
+				return err
+			}
 		}
-	}
-	_ = stdin.Close()
-
-	if err := cmd.Wait(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return fmt.Errorf("encode mp4: ffmpeg failed: %s", msg)
-		}
-		return fmt.Errorf("encode mp4: ffmpeg failed: %w", err)
-	}
-	if writeErr != nil {
-		return fmt.Errorf("encode mp4: write frames: %w", writeErr)
-	}
-	return nil
+		return nil
+	}, "encode mp4")
 }
 
 // EncodeGIF encodes deduplicated JPEG frames into an animated GIF using only the
