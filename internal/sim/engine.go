@@ -54,19 +54,21 @@ type compiledRoute struct {
 
 // Engine is a generic, stateful, SQLite-backed HTTP/SSE/Webhook simulator.
 type Engine struct {
-	mu        sync.Mutex
-	db        *sql.DB
-	packs     map[string]*config.Pack
-	packOrder []string
-	routes    []compiledRoute
-	colTypes  map[string]map[string]string // sqlTable -> colName -> UPPER type
-	secrets   map[string]string
-	faults    map[string][]activeFault
-	ledger    []LedgerEntry
-	snapshots map[string]*snapshotState
-	snapSeq   int
-	client    *http.Client
-	nowFn     func() time.Time
+	mu         sync.Mutex
+	db         *sql.DB
+	packs      map[string]*config.Pack
+	packOrder  []string
+	routes     []compiledRoute
+	colTypes   map[string]map[string]string // sqlTable -> colName -> UPPER type
+	secrets    map[string]string
+	faults     map[string][]activeFault
+	ledger     []LedgerEntry
+	snapshots  map[string]*snapshotState
+	snapSeq    int
+	client     *http.Client
+	nowFn      func() time.Time
+	nsMu       sync.RWMutex
+	namespaces map[string]*Engine
 }
 
 // NewEngine creates an in-memory SQLite simulator engine loaded with packs.
@@ -78,14 +80,15 @@ func NewEngine(packs []*config.Pack, secrets map[string]string) (*Engine, error)
 	db.SetMaxOpenConns(1)
 
 	e := &Engine{
-		db:        db,
-		packs:     make(map[string]*config.Pack, len(packs)),
-		colTypes:  make(map[string]map[string]string),
-		secrets:   cloneStringMap(secrets),
-		faults:    make(map[string][]activeFault),
-		snapshots: make(map[string]*snapshotState),
-		client:    &http.Client{Timeout: 5 * time.Second},
-		nowFn:     func() time.Time { return time.Now().UTC() },
+		db:         db,
+		packs:      make(map[string]*config.Pack, len(packs)),
+		colTypes:   make(map[string]map[string]string),
+		secrets:    cloneStringMap(secrets),
+		faults:     make(map[string][]activeFault),
+		snapshots:  make(map[string]*snapshotState),
+		client:     &http.Client{Timeout: 5 * time.Second},
+		nowFn:      func() time.Time { return time.Now().UTC() },
+		namespaces: make(map[string]*Engine),
 	}
 
 	for _, p := range packs {
@@ -97,14 +100,63 @@ func NewEngine(packs []*config.Pack, secrets map[string]string) (*Engine, error)
 	return e, nil
 }
 
-// Close releases the underlying SQLite connection.
+// Close releases the underlying SQLite connection and any lazy namespace engines.
 func (e *Engine) Close() error {
+	e.nsMu.Lock()
+	children := make([]*Engine, 0, len(e.namespaces))
+	for _, child := range e.namespaces {
+		children = append(children, child)
+	}
+	clear(e.namespaces)
+	e.nsMu.Unlock()
+
+	for _, child := range children {
+		_ = child.Close()
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.db != nil {
 		return e.db.Close()
 	}
 	return nil
+}
+
+func (e *Engine) engineForNamespace(rawNS string) (*Engine, error) {
+	ns := strings.TrimSpace(rawNS)
+	if ns == "" || ns == "default" {
+		return e, nil
+	}
+
+	e.nsMu.RLock()
+	child, ok := e.namespaces[ns]
+	e.nsMu.RUnlock()
+	if ok {
+		return child, nil
+	}
+
+	e.nsMu.Lock()
+	defer e.nsMu.Unlock()
+	if child, ok := e.namespaces[ns]; ok {
+		return child, nil
+	}
+
+	e.mu.Lock()
+	packsList := make([]*config.Pack, 0, len(e.packOrder))
+	for _, name := range e.packOrder {
+		packsList = append(packsList, e.packs[name])
+	}
+	secrets := cloneStringMap(e.secrets)
+	nowFn := e.nowFn
+	e.mu.Unlock()
+
+	child, err := NewEngine(packsList, secrets)
+	if err != nil {
+		return nil, fmt.Errorf("create namespace %q: %w", ns, err)
+	}
+	child.nowFn = nowFn
+	e.namespaces[ns] = child
+	return child, nil
 }
 
 // Clone creates an independent in-memory Engine copy with the current state (tables, faults, ledger).
@@ -411,12 +463,18 @@ func (e *Engine) Probe(packName, method, reqPath string, body []byte, headers ma
 }
 
 // ServeHTTP handles both /_sim/* control plane endpoints and simulated pack routes.
+// Requests carrying X-Rig-Namespace are routed to an isolated lazy-cloned Engine per namespace.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/_sim/") {
-		e.handleControl(w, r)
+	target, err := e.engineForNamespace(r.Header.Get("X-Rig-Namespace"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	e.handlePackRequest(w, r)
+	if strings.HasPrefix(r.URL.Path, "/_sim/") {
+		target.handleControl(w, r)
+		return
+	}
+	target.handlePackRequest(w, r)
 }
 
 func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {

@@ -174,6 +174,7 @@ type Flow struct {
 	Description string     `json:"description,omitempty"`
 	Actors      []string   `json:"actors,omitempty"`
 	Tags        []string   `json:"tags,omitempty"`
+	Serial      bool       `json:"serial,omitempty"`
 	Steps       []StepSpec `json:"steps"`
 }
 

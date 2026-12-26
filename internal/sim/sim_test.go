@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -233,5 +235,95 @@ func TestUnknownSignerListsValidSigners(t *testing.T) {
 	eng.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_sim/packs", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"signers":["meta","stripe"]`) {
 		t.Fatalf("expected signers in /_sim/packs, got: %s", rec.Body.String())
+	}
+}
+
+func TestNamespaceIsolation(t *testing.T) {
+	list, _, err := packs.LoadAll("")
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	eng, err := sim.NewEngine(list, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	srv := httptest.NewServer(eng)
+	defer srv.Close()
+
+	doReq := func(method, path, ns, body string) (int, string) {
+		req, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if ns != "" {
+			req.Header.Set("X-Rig-Namespace", ns)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	// Default namespace (omitted header) and explicit "default" share state.
+	code, _ := doReq(http.MethodPost, "/_sim/fault", "", `{"pack":"stripe","fault":"fail-next-cancel"}`)
+	if code != 200 {
+		t.Fatalf("set fault default: %d", code)
+	}
+
+	// Namespaced actor "flow/a" does NOT see default's fault.
+	code, body := doReq(http.MethodDelete, "/stripe/v1/subscriptions/sub_rig_active", "flow/a", "")
+	if code != 200 || !strings.Contains(body, `"canceled"`) {
+		t.Fatalf("expected 200 canceled in isolated namespace flow/a, got code=%d body=%s", code, body)
+	}
+
+	// Explicit "default" DOES still have the fault armed.
+	code, _ = doReq(http.MethodDelete, "/stripe/v1/subscriptions/sub_rig_active", "default", "")
+	if code != 500 {
+		t.Fatalf("expected 500 in default namespace, got %d", code)
+	}
+
+	// Concurrent fault + reset + ledger isolation across 8 namespaces.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ns := fmt.Sprintf("billing/actor_%d", idx)
+			if c, b := doReq(http.MethodPost, "/_sim/reset", ns, ""); c != 200 {
+				errs <- fmt.Errorf("%s reset: %d %s", ns, c, b)
+				return
+			}
+			if c, b := doReq(http.MethodPost, "/_sim/fault", ns, `{"pack":"stripe","fault":"fail-next-cancel"}`); c != 200 {
+				errs <- fmt.Errorf("%s fault: %d %s", ns, c, b)
+				return
+			}
+			if c, b := doReq(http.MethodDelete, "/stripe/v1/subscriptions/sub_rig_active", ns, ""); c != 500 {
+				errs <- fmt.Errorf("%s 1st cancel: want 500 got %d %s", ns, c, b)
+				return
+			}
+			if c, b := doReq(http.MethodDelete, "/stripe/v1/subscriptions/sub_rig_active", ns, ""); c != 200 {
+				errs <- fmt.Errorf("%s 2nd cancel: want 200 got %d %s", ns, c, b)
+				return
+			}
+			c, b := doReq(http.MethodGet, "/_sim/ledger?pack=stripe", ns, "")
+			if c != 200 || !strings.Contains(b, `"count":2`) {
+				errs <- fmt.Errorf("%s ledger: want count=2 got %d %s", ns, c, b)
+				return
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }

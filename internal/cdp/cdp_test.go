@@ -215,3 +215,80 @@ func TestHeadlessChromiumIntegration(t *testing.T) {
 		t.Fatalf("expected isolated localStorage values, got %q and %q", vals[0], vals[1])
 	}
 }
+
+func TestVisitSettleLatencyLoopback(t *testing.T) {
+	if _, err := DiscoverChrome(); err != nil {
+		t.Skipf("no local Chrome/Chromium installed: %v", err)
+	}
+
+	releaseHang := make(chan struct{})
+	defer close(releaseHang)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/fast", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Fast</title></head><body><h1>Fast</h1></body></html>`))
+	})
+	mux.HandleFunc("/hanging-subresource", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Hanging</title></head><body><h1>Ready</h1><img src="/hang" width="10" height="10" /></body></html>`))
+	})
+	mux.HandleFunc("/hang", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-releaseHang:
+		case <-r.Context().Done():
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	browser, err := Launch(ctx, Options{MaxTabs: 2})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	defer browser.Close()
+
+	page, err := browser.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("NewPage: %v", err)
+	}
+	defer page.Close()
+
+	// 1. Initial visit + same-URL re-visit with different viewport/color_scheme must settle promptly.
+	if _, err := page.Visit(ctx, srv.URL+"/fast", driver.VisitOptions{
+		Viewport:    &driver.Viewport{Width: 1280, Height: 800},
+		ColorScheme: "light",
+	}); err != nil {
+		t.Fatalf("Visit /fast #1: %v", err)
+	}
+
+	startSame := time.Now()
+	if _, err := page.Visit(ctx, srv.URL+"/fast", driver.VisitOptions{
+		Viewport:    &driver.Viewport{Width: 390, Height: 844},
+		ColorScheme: "dark",
+	}); err != nil {
+		t.Fatalf("Visit /fast #2: %v", err)
+	}
+	if elapsed := time.Since(startSame); elapsed > 2*time.Second {
+		t.Fatalf("same-URL revisit took %s, want < 2s", elapsed)
+	}
+
+	// 2. Page with a hanging subresource (blocking window.load) must still settle via DOMContentLoaded grace cap.
+	startHang := time.Now()
+	res, err := page.Visit(ctx, srv.URL+"/hanging-subresource", driver.VisitOptions{
+		Viewport: &driver.Viewport{Width: 1280, Height: 800},
+	})
+	if err != nil {
+		t.Fatalf("Visit /hanging-subresource: %v", err)
+	}
+	if res.Title != "Hanging" {
+		t.Fatalf("expected title Hanging, got %q", res.Title)
+	}
+	if elapsed := time.Since(startHang); elapsed > 2500*time.Millisecond {
+		t.Fatalf("hanging-subresource visit took %s, want < 2.5s", elapsed)
+	}
+}

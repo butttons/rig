@@ -151,43 +151,97 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		workerCount = len(items)
 	}
 
-	jobs := make(chan int, len(items))
-	for i := range items {
-		jobs <- i
+	type workerSim struct {
+		eng      *sim.Engine
+		srv      *httptest.Server
+		baseSnap string
+		cfg      *config.Config
 	}
-	close(jobs)
 
-	var wg sync.WaitGroup
-	wg.Add(workerCount)
-	for w := 0; w < workerCount; w++ {
-		go func() {
-			defer wg.Done()
-
-			var localSim *sim.Engine
-			var localSimSrv *httptest.Server
-			var baseSnap string
-			workerCfg := cfg
-			if opts.Sim != nil {
-				var err error
-				localSim, err = opts.Sim.Clone()
-				if err == nil {
-					localSimSrv = httptest.NewServer(localSim)
-					defer localSimSrv.Close()
-					defer localSim.Close()
-					baseSnap, _ = localSim.Snapshot()
-					workerCfg = cloneConfigWithSimSurface(cfg, localSimSrv.URL)
-				}
-			} else if opts.SimBaseURL != "" {
-				workerCfg = cloneConfigWithSimSurface(cfg, opts.SimBaseURL)
+	var simPool chan *workerSim
+	if opts.Sim != nil {
+		simPool = make(chan *workerSim, workerCount)
+		var created []*workerSim
+		for w := 0; w < workerCount; w++ {
+			ws := &workerSim{cfg: cfg}
+			if localSim, err := opts.Sim.Clone(); err == nil {
+				localSimSrv := httptest.NewServer(localSim)
+				baseSnap, _ := localSim.Snapshot()
+				ws.eng = localSim
+				ws.srv = localSimSrv
+				ws.baseSnap = baseSnap
+				ws.cfg = cloneConfigWithSimSurface(cfg, localSimSrv.URL, "")
 			}
-
-			for idx := range jobs {
-				if localSim != nil && baseSnap != "" {
-					_ = localSim.Restore(baseSnap)
+			created = append(created, ws)
+			simPool <- ws
+		}
+		defer func() {
+			for _, ws := range created {
+				if ws.srv != nil {
+					ws.srv.Close()
 				}
-				results[idx] = runOne(ctx, workerCfg, client, localSim, opts.SimBaseURL, browser, browserLaunchErr, moteOpts, visStore, items[idx])
+				if ws.eng != nil {
+					_ = ws.eng.Close()
+				}
 			}
 		}()
+	}
+
+	baseCfg := cfg
+	if opts.Sim == nil && opts.SimBaseURL != "" {
+		baseCfg = cloneConfigWithSimSurface(cfg, opts.SimBaseURL, "")
+	}
+
+	sem := make(chan struct{}, workerCount)
+	execIdx := func(idx int) {
+		sem <- struct{}{}
+		defer func() { <-sem }()
+
+		var localSim *sim.Engine
+		runCfg := baseCfg
+		if simPool != nil {
+			ws := <-simPool
+			defer func() { simPool <- ws }()
+			if ws.eng != nil && ws.baseSnap != "" {
+				_ = ws.eng.Restore(ws.baseSnap)
+			}
+			localSim = ws.eng
+			runCfg = ws.cfg
+		}
+		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, browser, browserLaunchErr, moteOpts, visStore, items[idx])
+	}
+
+	var parallelIndices []int
+	serialGroups := make(map[string][]int)
+	var serialOrder []string
+	for i, it := range items {
+		if it.flow.Serial {
+			if _, exists := serialGroups[it.flow.ID]; !exists {
+				serialOrder = append(serialOrder, it.flow.ID)
+			}
+			serialGroups[it.flow.ID] = append(serialGroups[it.flow.ID], i)
+		} else {
+			parallelIndices = append(parallelIndices, i)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for _, idx := range parallelIndices {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			execIdx(i)
+		}(idx)
+	}
+	for _, flowID := range serialOrder {
+		indices := serialGroups[flowID]
+		wg.Add(1)
+		go func(group []int) {
+			defer wg.Done()
+			for _, i := range group {
+				execIdx(i)
+			}
+		}(indices)
 	}
 	wg.Wait()
 
@@ -272,6 +326,12 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		Passed: true,
 	}
 
+	simNamespace := ""
+	if localSim == nil && simBaseURL != "" && !item.flow.Serial {
+		simNamespace = item.flow.ID + "/" + item.actorName
+		cfg = cloneConfigWithSimSurface(cfg, simBaseURL, simNamespace)
+	}
+
 	actorCopy := item.actor
 	if simSurf, ok := cfg.Surfaces["sim"]; ok && simSurf.BaseURL != "" {
 		vars := make(map[string]string, len(item.actor.Vars)+1)
@@ -332,7 +392,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 				ui = pg
 			}
 		}
-		if err := execStep(ctx, cfg, client, localSim, simBaseURL, ui, visStore, item.flow.ID, item.actorName, actorCopy, step); err != nil {
+		if err := execStep(ctx, cfg, client, localSim, simBaseURL, simNamespace, ui, visStore, item.flow.ID, item.actorName, actorCopy, step); err != nil {
 			res.Passed = false
 			res.FailedAt = stepLabel
 			res.RootCause = err.Error()
@@ -344,7 +404,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 	return res
 }
 
-func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, ui driver.UIDriver, visStore *visual.Store, flowID, actorName string, actor config.ActorConfig, step config.StepSpec) error {
+func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL, simNamespace string, ui driver.UIDriver, visStore *visual.Store, flowID, actorName string, actor config.ActorConfig, step config.StepSpec) error {
 	switch step.Kind {
 	case "sim.seed":
 		rows := make([]map[string]any, len(step.Rows))
@@ -355,7 +415,7 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			return localSim.Seed(step.Pack, step.Table, rows)
 		}
 		if simBaseURL != "" {
-			return postSimControl(ctx, client, simBaseURL, "/_sim/seed", map[string]any{
+			return postSimControl(ctx, client, simBaseURL, simNamespace, "/_sim/seed", map[string]any{
 				"pack":  step.Pack,
 				"table": step.Table,
 				"rows":  rows,
@@ -368,7 +428,7 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			return localSim.SetFault(step.Pack, step.Fault, step.Clear, 0)
 		}
 		if simBaseURL != "" {
-			return postSimControl(ctx, client, simBaseURL, "/_sim/fault", map[string]any{
+			return postSimControl(ctx, client, simBaseURL, simNamespace, "/_sim/fault", map[string]any{
 				"pack":  step.Pack,
 				"fault": step.Fault,
 				"clear": step.Clear,
@@ -393,7 +453,7 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 				Status       int    `json:"status"`
 				ResponseBody string `json:"response_body"`
 			}
-			if err := postSimControl(ctx, client, simBaseURL, "/_sim/webhook", map[string]any{
+			if err := postSimControl(ctx, client, simBaseURL, simNamespace, "/_sim/webhook", map[string]any{
 				"pack":    step.Pack,
 				"signer":  step.Signer,
 				"target":  target,
@@ -413,7 +473,7 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			count = len(localSim.Ledger(step.Pack, step.Method, pathFilter))
 		} else if simBaseURL != "" {
 			var err error
-			count, err = getSimLedgerCount(ctx, client, simBaseURL, step.Pack, step.Method, pathFilter)
+			count, err = getSimLedgerCount(ctx, client, simBaseURL, simNamespace, step.Pack, step.Method, pathFilter)
 			if err != nil {
 				return err
 			}
@@ -847,7 +907,7 @@ func truncate(s string, max int) string {
 	return s[:max] + "..."
 }
 
-func cloneConfigWithSimSurface(cfg *config.Config, simURL string) *config.Config {
+func cloneConfigWithSimSurface(cfg *config.Config, simURL, simNamespace string) *config.Config {
 	cp := *cfg
 	surfs := make(map[string]config.SurfaceConfig, len(cfg.Surfaces)+1)
 	for k, v := range cfg.Surfaces {
@@ -858,12 +918,26 @@ func cloneConfigWithSimSurface(cfg *config.Config, simURL string) *config.Config
 	if existing.Kind == "" {
 		existing.Kind = "http"
 	}
+	if simNamespace != "" {
+		hdrs := make(map[string]string, len(existing.Headers)+1)
+		hasNS := false
+		for k, v := range existing.Headers {
+			hdrs[k] = v
+			if strings.EqualFold(k, "X-Rig-Namespace") {
+				hasNS = true
+			}
+		}
+		if !hasNS {
+			hdrs["X-Rig-Namespace"] = simNamespace
+		}
+		existing.Headers = hdrs
+	}
 	surfs["sim"] = existing
 	cp.Surfaces = surfs
 	return &cp
 }
 
-func postSimControl(ctx context.Context, client *http.Client, baseURL, path string, payload any, out any) error {
+func postSimControl(ctx context.Context, client *http.Client, baseURL, namespace, path string, payload any, out any) error {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -873,6 +947,9 @@ func postSimControl(ctx context.Context, client *http.Client, baseURL, path stri
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if namespace != "" {
+		req.Header.Set("X-Rig-Namespace", namespace)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return annotateConnRefused("sim", err)
@@ -894,7 +971,7 @@ func postSimControl(ctx context.Context, client *http.Client, baseURL, path stri
 	return nil
 }
 
-func getSimLedgerCount(ctx context.Context, client *http.Client, baseURL, pack, method, pathContains string) (int, error) {
+func getSimLedgerCount(ctx context.Context, client *http.Client, baseURL, namespace, pack, method, pathContains string) (int, error) {
 	q := url.Values{}
 	if pack != "" {
 		q.Set("pack", pack)
@@ -912,6 +989,9 @@ func getSimLedgerCount(ctx context.Context, client *http.Client, baseURL, pack, 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return 0, err
+	}
+	if namespace != "" {
+		req.Header.Set("X-Rig-Namespace", namespace)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

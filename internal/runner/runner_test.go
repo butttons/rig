@@ -3,10 +3,13 @@ package runner_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/butttons/rig/internal/config"
 	"github.com/butttons/rig/internal/runner"
@@ -217,5 +220,157 @@ func TestRunnerSharedSimStateAndConnRefusedHint(t *testing.T) {
 	}
 	if repDead.Failed != 1 || !strings.Contains(repDead.Results[0].RootCause, "rig up") {
 		t.Fatalf("expected connection refused hint mentioning `rig up`, got %+v", repDead.Results)
+	}
+}
+
+func TestConcurrentExternalSimNamespaceFaultIsolation(t *testing.T) {
+	packList, _, err := packs.LoadAll("")
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	eng, err := sim.NewEngine(packList, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	extSrv := httptest.NewServer(eng)
+	defer extSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Concurrency = 8
+	for i := 0; i < 8; i++ {
+		name := fmt.Sprintf("actor_%d", i)
+		cfg.Actors[name] = config.ActorConfig{Plan: "pro", Role: "owner", Tenant: name}
+	}
+
+	flow := &config.Flow{
+		ID: "billing.fault-isolation",
+		Steps: []config.StepSpec{
+			{
+				Name:    "reset-sim",
+				Kind:    "http",
+				Surface: "sim",
+				Method:  "POST",
+				Path:    "/_sim/reset",
+				Expect:  &config.ExpectSpec{Status: intPtr(200)},
+			},
+			{
+				Name:  "arm-fault",
+				Kind:  "sim.fault",
+				Pack:  "stripe",
+				Fault: "fail-next-cancel",
+			},
+			{
+				Name:    "first-cancel-fails",
+				Kind:    "http",
+				Surface: "sim",
+				Method:  "DELETE",
+				Path:    "/stripe/v1/subscriptions/sub_rig_active",
+				Expect:  &config.ExpectSpec{Status: intPtr(500)},
+			},
+			{
+				Name:    "retry-cancel-succeeds",
+				Kind:    "http",
+				Surface: "sim",
+				Method:  "DELETE",
+				Path:    "/stripe/v1/subscriptions/sub_rig_active",
+				Expect:  &config.ExpectSpec{Status: intPtr(200), Contains: `"canceled"`},
+			},
+			{
+				Name:   "assert-two-calls",
+				Kind:   "sim.assert_ledger",
+				Pack:   "stripe",
+				Method: "DELETE",
+				Path:   "/v1/subscriptions/sub_rig_active",
+				Expect: &config.ExpectSpec{ExactCount: intPtr(2)},
+			},
+		},
+	}
+
+	rep, err := runner.Run(context.Background(), runner.Options{
+		Config:      cfg,
+		Flows:       []*config.Flow{flow},
+		SimBaseURL:  extSrv.URL,
+		Concurrency: 8,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Total != 8 || rep.Passed != 8 || rep.Failed != 0 {
+		t.Fatalf("expected all 8 actors to pass with isolated namespaces, got passed=%d failed=%d clusters=%+v", rep.Passed, rep.Failed, rep.Clusters)
+	}
+}
+
+func TestSerialFlowRunsActorsSeriallyWhileOtherFlowsParallelize(t *testing.T) {
+	var serialInFlight atomic.Int32
+	var serialMax atomic.Int32
+	var parallelInFlight atomic.Int32
+	var parallelMax atomic.Int32
+
+	recordMax := func(maxVal *atomic.Int32, cur int32) {
+		for {
+			prev := maxVal.Load()
+			if cur <= prev || maxVal.CompareAndSwap(prev, cur) {
+				return
+			}
+		}
+	}
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/serial" {
+			cur := serialInFlight.Add(1)
+			recordMax(&serialMax, cur)
+			time.Sleep(25 * time.Millisecond)
+			serialInFlight.Add(-1)
+		} else {
+			cur := parallelInFlight.Add(1)
+			recordMax(&parallelMax, cur)
+			time.Sleep(40 * time.Millisecond)
+			parallelInFlight.Add(-1)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer apiSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Concurrency = 6
+	cfg.Surfaces["api"] = config.SurfaceConfig{Kind: "http", BaseURL: apiSrv.URL}
+	for i := 0; i < 4; i++ {
+		name := fmt.Sprintf("a%d", i)
+		cfg.Actors[name] = config.ActorConfig{Role: "owner"}
+	}
+
+	serialFlow := &config.Flow{
+		ID:     "serial.shared-state",
+		Serial: true,
+		Steps: []config.StepSpec{
+			{Kind: "http", Surface: "api", Method: "POST", Path: "/serial", Expect: &config.ExpectSpec{Status: intPtr(200)}},
+		},
+	}
+	parallelFlow := &config.Flow{
+		ID: "parallel.fanout",
+		Steps: []config.StepSpec{
+			{Kind: "http", Surface: "api", Method: "GET", Path: "/parallel", Expect: &config.ExpectSpec{Status: intPtr(200)}},
+		},
+	}
+
+	rep, err := runner.Run(context.Background(), runner.Options{
+		Config:      cfg,
+		Flows:       []*config.Flow{serialFlow, parallelFlow},
+		Concurrency: 6,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Total != 8 || rep.Passed != 8 || rep.Failed != 0 {
+		t.Fatalf("expected 8/8 passed, got %+v", rep)
+	}
+	if serialMax.Load() != 1 {
+		t.Fatalf("expected serial flow max in-flight == 1, got %d", serialMax.Load())
+	}
+	if parallelMax.Load() < 2 {
+		t.Fatalf("expected parallel flow max in-flight >= 2, got %d", parallelMax.Load())
 	}
 }

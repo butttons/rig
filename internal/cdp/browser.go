@@ -350,6 +350,7 @@ func (b *Browser) NewPage(ctx context.Context) (*Page, error) {
 		sessionID:        aRes.SessionID,
 		releaseSem:       release,
 		loadCh:           make(chan struct{}, 4),
+		domCh:            make(chan struct{}, 4),
 	}
 	b.setHandler(aRes.SessionID, p.handleEvent)
 

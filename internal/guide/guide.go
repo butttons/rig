@@ -53,6 +53,7 @@ Next:
 
 Flows live in rig/flows/*.jsonc (configurable via flows_dir in rig.jsonc).
 Each (flow, actor) pair executes in parallel with <1ms isolated simulator snapshot/restore.
+Set "serial": true on a flow to run its actors serially (concurrency=1 for that flow, using the default shared simulator namespace) while other flows continue fanning out in parallel.
 
 Step Kinds:
   - sim.seed           Insert/replace rows in a pack table
@@ -111,6 +112,7 @@ Start standalone:
 Routing:
   /<pack>/<route>    e.g. http://127.0.0.1:18080/stripe/v1/customers
   /<route>           direct match (or with X-Rig-Pack: <pack>)
+  X-Rig-Namespace    optional header isolating state/faults/ledger per namespace (defaults to "default")
 
 Universal Control Plane:
   POST /_sim/reset      Reset all tables to initial seeds, clear faults & ledger

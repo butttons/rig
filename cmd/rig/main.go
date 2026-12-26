@@ -28,7 +28,7 @@ import (
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.3.0"
+const version = "0.3.1"
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))

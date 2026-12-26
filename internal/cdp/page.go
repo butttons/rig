@@ -32,6 +32,7 @@ type Page struct {
 	serverErrors  []string
 	externalReqs  []string
 	loadCh        chan struct{}
+	domCh         chan struct{}
 }
 
 func (p *Page) handleEvent(method string, params json.RawMessage) {
@@ -39,6 +40,12 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 	case "Page.loadEventFired":
 		select {
 		case p.loadCh <- struct{}{}:
+		default:
+		}
+
+	case "Page.domContentEventFired":
+		select {
+		case p.domCh <- struct{}{}:
 		default:
 		}
 
@@ -139,6 +146,7 @@ func (p *Page) ResetEvents() {
 	for {
 		select {
 		case <-p.loadCh:
+		case <-p.domCh:
 		default:
 			return
 		}
@@ -198,6 +206,8 @@ func (p *Page) Visit(ctx context.Context, rawURL string, opts driver.VisitOption
 	}
 
 	var navRes struct {
+		FrameID   string `json:"frameId"`
+		LoaderID  string `json:"loaderId"`
 		ErrorText string `json:"errorText"`
 	}
 	if err := p.browser.send(ctx, p.sessionID, "Page.navigate", map[string]any{
@@ -209,13 +219,38 @@ func (p *Page) Visit(ctx context.Context, rawURL string, opts driver.VisitOption
 		return nil, fmt.Errorf("navigate %s: %s", rawURL, navRes.ErrorText)
 	}
 
-	waitTimer := time.NewTimer(10 * time.Second)
-	defer waitTimer.Stop()
-	select {
-	case <-p.loadCh:
-	case <-waitTimer.C:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	// Same-document navigations (e.g. re-visiting the current URL with a new viewport/color_scheme
+	// or hash-only change) return an empty loaderId and never emit Page.loadEventFired.
+	if navRes.LoaderID != "" {
+		loadTimeout := 10 * time.Second
+		domGrace := 1500 * time.Millisecond
+		if IsLoopbackURL(rawURL) {
+			loadTimeout = 3 * time.Second
+			domGrace = 600 * time.Millisecond
+		}
+
+		waitTimer := time.NewTimer(loadTimeout)
+		select {
+		case <-p.loadCh:
+		case <-p.domCh:
+			// DOMContentLoaded fired; cap wait for loadEventFired so hanging subresources,
+			// SSE streams, or Vite HMR connections cannot stall Visit for seconds.
+			graceTimer := time.NewTimer(domGrace)
+			select {
+			case <-p.loadCh:
+			case <-graceTimer.C:
+			case <-ctx.Done():
+				graceTimer.Stop()
+				waitTimer.Stop()
+				return nil, ctx.Err()
+			}
+			graceTimer.Stop()
+		case <-waitTimer.C:
+		case <-ctx.Done():
+			waitTimer.Stop()
+			return nil, ctx.Err()
+		}
+		waitTimer.Stop()
 	}
 
 	// Brief settle tick for synchronous layout / microtasks.

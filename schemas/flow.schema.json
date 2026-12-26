@@ -18,6 +18,10 @@
       "type": "array",
       "items": { "type": "string" }
     },
+    "serial": {
+      "type": "boolean",
+      "description": "When true, actors in this flow run serially (concurrency=1 for this flow) and use the default simulator namespace."
+    },
     "steps": {
       "type": "array",
       "minItems": 1,
