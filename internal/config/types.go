@@ -250,6 +250,20 @@ type StepSpec struct {
 	FullPage       bool              `json:"full_page,omitempty"`
 	Tolerance      *uint8            `json:"tolerance,omitempty"`
 	Masks          []MaskSpec        `json:"masks,omitempty"`
+	MaskRegions    []MaskSpec        `json:"mask_regions,omitempty"`
+	Direction      string            `json:"direction,omitempty"`
+	Amount         float64           `json:"amount,omitempty"`
+	DurationMS     int               `json:"duration_ms,omitempty"`
+	X1             *float64          `json:"x1,omitempty"`
+	Y1             *float64          `json:"y1,omitempty"`
+	X2             *float64          `json:"x2,omitempty"`
+	Y2             *float64          `json:"y2,omitempty"`
+	Button         string            `json:"button,omitempty"`
+	Action         string            `json:"action,omitempty"`
+	Time           string            `json:"time,omitempty"`
+	BatteryLevel   *int              `json:"battery_level,omitempty"`
+	WifiBars       *int              `json:"wifi_bars,omitempty"`
+	CellularBars   *int              `json:"cellular_bars,omitempty"`
 	Expect         *ExpectSpec       `json:"expect,omitempty"`
 }
 

@@ -79,6 +79,34 @@ type StorageSpec struct {
 	Cookies        []CookieSpec      `json:"cookies,omitempty"`
 }
 
+// SwipeOptions configures a directional or coordinate swipe gesture.
+type SwipeOptions struct {
+	Direction  string  `json:"direction,omitempty"` // "up" | "down" | "left" | "right"
+	Selector   string  `json:"selector,omitempty"`
+	X1         float64 `json:"x1,omitempty"`
+	Y1         float64 `json:"y1,omitempty"`
+	X2         float64 `json:"x2,omitempty"`
+	Y2         float64 `json:"y2,omitempty"`
+	DurationMS int     `json:"duration_ms,omitempty"`
+	HasCoords  bool    `json:"has_coords,omitempty"`
+}
+
+// ScrollOptions configures a semantic scroll gesture.
+type ScrollOptions struct {
+	Direction string  `json:"direction,omitempty"` // "up" | "down" | "left" | "right" | "top" | "bottom" | "refresh"
+	Amount    float64 `json:"amount,omitempty"`    // 0.1..1.0 (mote default 0.6)
+	Selector  string  `json:"selector,omitempty"`  // optional target element to scroll until visible
+}
+
+// StatusBarOptions configures simulator status bar overrides for deterministic baselines.
+type StatusBarOptions struct {
+	Action       string `json:"action,omitempty"`        // "override" (default) | "clear" | "list"
+	Time         string `json:"time,omitempty"`          // e.g. "9:41"
+	BatteryLevel *int   `json:"battery_level,omitempty"` // 0..100
+	WifiBars     *int   `json:"wifi_bars,omitempty"`     // 0..3
+	CellularBars *int   `json:"cellular_bars,omitempty"` // 0..4
+}
+
 // UIDriver abstracts UI automation across Web CDP (Phase 2) and mobile simulators
 // like mote for iOS/Android (Phase 3).
 type UIDriver interface {
@@ -106,4 +134,15 @@ type BrowserDriver interface {
 	AssertURL(ctx context.Context, contains, equals string) error
 	Eval(ctx context.Context, script string) (any, error)
 	SetStorage(ctx context.Context, spec StorageSpec) error
+}
+
+// MobileDriver extends UIDriver with mobile simulator gestures and system verbs.
+type MobileDriver interface {
+	UIDriver
+	Swipe(ctx context.Context, opts SwipeOptions) error
+	Scroll(ctx context.Context, opts ScrollOptions) error
+	WaitFor(ctx context.Context, opts WaitForOptions) error
+	DismissAlert(ctx context.Context) error
+	Button(ctx context.Context, name string) error
+	StatusBar(ctx context.Context, opts StatusBarOptions) error
 }

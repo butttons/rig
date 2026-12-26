@@ -118,7 +118,9 @@ Step Kinds:
   - cdp.set_storage    Seed local_storage, session_storage, and cookies via CDP
   - cdp.expect_visible Assert CSS selector is rendered and visible
   - cdp.check_invariants Run layout & runtime invariants on current page
-  - cdp.screenshot     Capture PNG, diff against rig/baselines/<flow>/<state>.png
+  - cdp.screenshot     Capture PNG, diff against rig/baselines/<flow>/<state>.png (supports masks / mask_regions)
+  - mote.* / ui.*      Mobile & driver-agnostic aliases: visit, click, fill, expect_visible,
+                       check_invariants, screenshot, swipe, scroll, wait_for, dismiss_alert, button, status_bar
 
 Actor Templates:
   {{actor.name}}, {{actor.plan}}, {{actor.role}}, {{actor.tenant}}, {{actor.token}}, {{actor.vars.<key>}}
@@ -202,7 +204,7 @@ Browser Verbs (BrowserDriver):
   - cdp.set_storage    Seed localStorage, sessionStorage, and cookies without UI login
   - cdp.expect_visible Assert selector is rendered & visible
   - cdp.check_invariants Run layout & runtime invariants
-  - cdp.screenshot     Capture PNG & diff against rig/baselines/<flow>/<state>.png
+  - cdp.screenshot     Capture PNG & diff against rig/baselines/<flow>/<state>.png (supports masks / mask_regions)
 
 Universal Invariants (checked automatically on cdp.visit & cdp.check_invariants):
   - no-console-error      zero Runtime.exceptionThrown / console.error
@@ -230,16 +232,32 @@ Next:
 Engine:
   - Optional UIDriver plugin enabled via "driver": "mote" in rig.jsonc
   - Shells out cleanly to the mote binary (override with RIG_MOTE_BIN=/path/to/mote)
-  - Reuses the exact same rig flows (cdp.*) and visual diff filmstrip (.rig/out/diff.html)
+  - Reuses the exact same rig flows (cdp.*, ui.*, and mote.*) and visual diff filmstrip (.rig/out/diff.html)
 
-UIDriver Mapping:
+UIDriver & MobileDriver Mapping:
   - Visit(url)         -> mote open <session> <url> --json
   - Click(selector)    -> mote tap <session> <selector> --settle --json
   - Fill(sel, value)   -> mote fill <session> <selector> <value> --settle --json
   - AssertVisible(txt) -> mote snapshot <session> --full --json (matches text/label/id/ref)
   - CheckInvariants()  -> non-empty-screen & no-error-banner checks on snapshot
-  - Screenshot()       -> mote screenshot <session> --out <tmp.png> --json
+  - Screenshot()       -> mote screenshot <session> --out <tmp.png> --json (supports mask_regions)
+  - Swipe(opts)        -> mote swipe <session> <x1> <y1> <x2> <y2> [durationMs] --settle --json
+  - Scroll(opts)       -> mote scroll <session> <dir> [amount] --settle --json (optional scroll-to-selector)
+  - WaitFor(opts)      -> mote wait <session> <text|absent|selector> --timeout <ms> --json
+  - DismissAlert()     -> mote dismiss-alert <session> --json
+  - Button(name)       -> mote button <session> <home|back|app_switcher|rotate> --settle --json
+                          (lock/unlock -> mote device lock|unlock <session> --settle --json)
+  - StatusBar(opts)    -> mote device status-bar <session> override|clear|list [--time 9:41 ...] --json
   - Close()            -> mote stop <session> --json (only if leased by rig)
+
+Flow Steps (mote.* or driver-agnostic ui.*):
+  - mote.swipe / ui.swipe            direction (up|down|left|right) or x1,y1,x2,y2, optional duration_ms
+  - mote.scroll / ui.scroll          direction (up|down|left|right|top|bottom|refresh), optional amount, selector
+  - mote.wait_for / ui.wait_for      selector or text, state (visible|hidden|attached), timeout_ms
+  - mote.dismiss_alert               dismiss blocking native system/permission alert
+  - mote.button / ui.button          button (home|back|app_switcher|rotate|lock|unlock)
+  - mote.status_bar / ui.status_bar  action (override|clear|list), time, battery_level, wifi_bars, cellular_bars
+  - mote.screenshot / ui.screenshot  state, tolerance, mask_regions / masks ([{x,y,width,height}])
 
 rig.jsonc snippet:
   {

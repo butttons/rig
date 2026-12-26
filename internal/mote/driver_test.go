@@ -29,7 +29,7 @@ case "$cmd" in
   lease)
     echo '{"sessionId":"sess_test_123"}'
     ;;
-  open|tap|fill|stop)
+  open|tap|fill|stop|swipe|scroll|wait|dismiss-alert|button|device)
     echo '{"ok":true}'
     ;;
   snapshot)
@@ -251,4 +251,127 @@ func TestDriverInvariants(t *testing.T) {
 			t.Fatalf("expected no-error-banner failure, got %+v", failures)
 		}
 	})
+}
+
+func TestDriverMobileVerbs(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "mote.log")
+	pngPath, _ := makeTestPNG(t)
+	snap := `{"elements":[
+		{"ref":"@e1","role":"AXStaticText","label":"Radar","text":"Radar","id":"radar-title"}
+	]}`
+	bin := writeFakeMote(t, logPath, pngPath, snap)
+
+	d, err := New(Options{Bin: bin, SessionID: "sess_m1"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	// Swipe: directional + coords with duration + invalid direction.
+	if err := d.Swipe(ctx, driver.SwipeOptions{Direction: "up"}); err != nil {
+		t.Fatalf("Swipe up: %v", err)
+	}
+	if err := d.Swipe(ctx, driver.SwipeOptions{Direction: "left", DurationMS: 250}); err != nil {
+		t.Fatalf("Swipe left: %v", err)
+	}
+	if err := d.Swipe(ctx, driver.SwipeOptions{HasCoords: true, X1: 0.5, Y1: 0.8, X2: 0.5, Y2: 0.2, DurationMS: 300}); err != nil {
+		t.Fatalf("Swipe coords: %v", err)
+	}
+	if err := d.Swipe(ctx, driver.SwipeOptions{Direction: "diagonal"}); err == nil {
+		t.Errorf("expected error for invalid swipe direction")
+	}
+
+	// Scroll: directional + amount + selector already visible + invalid direction.
+	if err := d.Scroll(ctx, driver.ScrollOptions{Direction: "down", Amount: 0.7}); err != nil {
+		t.Fatalf("Scroll down: %v", err)
+	}
+	if err := d.Scroll(ctx, driver.ScrollOptions{Direction: "down", Selector: "Radar"}); err != nil {
+		t.Fatalf("Scroll to existing selector: %v", err)
+	}
+	if err := d.Scroll(ctx, driver.ScrollOptions{Direction: "sideways"}); err == nil {
+		t.Errorf("expected error for invalid scroll direction")
+	}
+
+	// WaitFor: selector visible, text visible, hidden (absent), invalid state.
+	if err := d.WaitFor(ctx, driver.WaitForOptions{Selector: "#sheet", TimeoutMS: 2500}); err != nil {
+		t.Fatalf("WaitFor selector: %v", err)
+	}
+	if err := d.WaitFor(ctx, driver.WaitForOptions{Text: "Loaded", State: "visible", TimeoutMS: 4000}); err != nil {
+		t.Fatalf("WaitFor text: %v", err)
+	}
+	if err := d.WaitFor(ctx, driver.WaitForOptions{Text: "Spinner", State: "hidden"}); err != nil {
+		t.Fatalf("WaitFor hidden: %v", err)
+	}
+	if err := d.WaitFor(ctx, driver.WaitForOptions{Selector: "#x", State: "bogus"}); err == nil {
+		t.Errorf("expected error for invalid wait state")
+	}
+
+	// DismissAlert.
+	if err := d.DismissAlert(ctx); err != nil {
+		t.Fatalf("DismissAlert: %v", err)
+	}
+
+	// Button: standard + lock + unlock + invalid.
+	for _, b := range []string{"home", "back", "app_switcher", "rotate", "lock", "unlock"} {
+		if err := d.Button(ctx, b); err != nil {
+			t.Fatalf("Button(%q): %v", b, err)
+		}
+	}
+	if err := d.Button(ctx, "power"); err == nil {
+		t.Errorf("expected error for unsupported button")
+	}
+
+	// StatusBar: default override, explicit override, clear, list, invalid.
+	batt, wifi, cell := 85, 2, 4
+	if err := d.StatusBar(ctx, driver.StatusBarOptions{}); err != nil {
+		t.Fatalf("StatusBar default override: %v", err)
+	}
+	if err := d.StatusBar(ctx, driver.StatusBarOptions{
+		Action:       "override",
+		Time:         "10:30",
+		BatteryLevel: &batt,
+		WifiBars:     &wifi,
+		CellularBars: &cell,
+	}); err != nil {
+		t.Fatalf("StatusBar explicit override: %v", err)
+	}
+	if err := d.StatusBar(ctx, driver.StatusBarOptions{Action: "clear"}); err != nil {
+		t.Fatalf("StatusBar clear: %v", err)
+	}
+	if err := d.StatusBar(ctx, driver.StatusBarOptions{Action: "list"}); err != nil {
+		t.Fatalf("StatusBar list: %v", err)
+	}
+	if err := d.StatusBar(ctx, driver.StatusBarOptions{Action: "reset"}); err == nil {
+		t.Errorf("expected error for invalid status_bar action")
+	}
+
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	logStr := string(logBytes)
+	for _, want := range []string{
+		"swipe sess_m1 0.5 0.78 0.5 0.22 --settle --json",
+		"swipe sess_m1 0.85 0.5 0.15 0.5 250 --settle --json",
+		"swipe sess_m1 0.5 0.8 0.5 0.2 300 --settle --json",
+		"scroll sess_m1 down 0.7 --settle --json",
+		"wait sess_m1 #sheet --timeout 2500 --json",
+		"wait sess_m1 text Loaded --timeout 4000 --json",
+		"wait sess_m1 absent Spinner --timeout 5000 --json",
+		"dismiss-alert sess_m1 --json",
+		"button sess_m1 home --settle --json",
+		"button sess_m1 back --settle --json",
+		"button sess_m1 app_switcher --settle --json",
+		"button sess_m1 rotate --settle --json",
+		"device lock sess_m1 --settle --json",
+		"device unlock sess_m1 --settle --json",
+		"device status-bar sess_m1 override --time 9:41 --battery-level 100 --wifi-bars 3 --json",
+		"device status-bar sess_m1 override --time 10:30 --battery-level 85 --wifi-bars 2 --cellular-bars 4 --json",
+		"device status-bar sess_m1 clear --json",
+		"device status-bar sess_m1 list --json",
+	} {
+		if !strings.Contains(logStr, want) {
+			t.Errorf("expected command %q in log:\n%s", want, logStr)
+		}
+	}
 }

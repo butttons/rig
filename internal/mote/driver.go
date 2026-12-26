@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,8 +15,11 @@ import (
 	"github.com/butttons/rig/internal/driver"
 )
 
-// Compile-time check that *Driver implements driver.UIDriver.
-var _ driver.UIDriver = (*Driver)(nil)
+// Compile-time check that *Driver implements driver.UIDriver and driver.MobileDriver.
+var (
+	_ driver.UIDriver     = (*Driver)(nil)
+	_ driver.MobileDriver = (*Driver)(nil)
+)
 
 // Options configures a mote mobile simulator driver instance.
 type Options struct {
@@ -209,6 +213,232 @@ func (d *Driver) Screenshot(ctx context.Context, _ driver.ScreenshotOptions) ([]
 		return nil, fmt.Errorf("mote screenshot wrote empty file")
 	}
 	return data, nil
+}
+
+// Swipe performs a coordinate or directional swipe gesture via mote swipe.
+// Exact CLI form: mote swipe <sessionId> <x1> <y1> <x2> <y2> [durationMs] --settle --json
+func (d *Driver) Swipe(ctx context.Context, opts driver.SwipeOptions) error {
+	sid, err := d.ensureSession(ctx)
+	if err != nil {
+		return err
+	}
+	x1, y1, x2, y2 := opts.X1, opts.Y1, opts.X2, opts.Y2
+	if !opts.HasCoords {
+		switch strings.ToLower(strings.TrimSpace(opts.Direction)) {
+		case "up":
+			x1, y1, x2, y2 = 0.5, 0.78, 0.5, 0.22
+		case "down":
+			x1, y1, x2, y2 = 0.5, 0.22, 0.5, 0.78
+		case "left":
+			x1, y1, x2, y2 = 0.85, 0.5, 0.15, 0.5
+		case "right":
+			x1, y1, x2, y2 = 0.15, 0.5, 0.85, 0.5
+		default:
+			return fmt.Errorf("mote swipe: direction %q must be up, down, left, or right (or provide x1,y1,x2,y2)", opts.Direction)
+		}
+	}
+	args := []string{
+		"swipe", sid,
+		formatFloat(x1), formatFloat(y1), formatFloat(x2), formatFloat(y2),
+	}
+	if opts.DurationMS > 0 {
+		args = append(args, strconv.Itoa(opts.DurationMS))
+	}
+	args = append(args, "--settle", "--json")
+	if _, err := d.run(ctx, args...); err != nil {
+		return fmt.Errorf("mote swipe: %w", err)
+	}
+	return nil
+}
+
+// Scroll performs a semantic scroll gesture via mote scroll.
+// When opts.Selector is set, scrolls up to 6 times until the selector appears in snapshot.
+// Exact CLI form: mote scroll <sessionId> <up|down|left|right|top|bottom|refresh> [amount] --settle --json
+func (d *Driver) Scroll(ctx context.Context, opts driver.ScrollOptions) error {
+	sid, err := d.ensureSession(ctx)
+	if err != nil {
+		return err
+	}
+	dir := strings.ToLower(strings.TrimSpace(opts.Direction))
+	if dir == "" {
+		dir = "down"
+	}
+	switch dir {
+	case "up", "down", "left", "right", "top", "bottom", "refresh":
+	default:
+		return fmt.Errorf("mote scroll: invalid direction %q (expected up, down, left, right, top, bottom, or refresh)", opts.Direction)
+	}
+
+	buildArgs := func() []string {
+		args := []string{"scroll", sid, dir}
+		if opts.Amount > 0 {
+			args = append(args, formatFloat(opts.Amount))
+		}
+		args = append(args, "--settle", "--json")
+		return args
+	}
+
+	if strings.TrimSpace(opts.Selector) == "" {
+		if _, err := d.run(ctx, buildArgs()...); err != nil {
+			return fmt.Errorf("mote scroll %s: %w", dir, err)
+		}
+		return nil
+	}
+
+	const maxScrolls = 6
+	for i := 0; i <= maxScrolls; i++ {
+		out, err := d.run(ctx, "snapshot", sid, "--full", "--json")
+		if err != nil {
+			return fmt.Errorf("mote snapshot: %w", err)
+		}
+		if snapshotContains(parseSnapshot(out), opts.Selector) {
+			return nil
+		}
+		if i == maxScrolls {
+			break
+		}
+		if _, err := d.run(ctx, buildArgs()...); err != nil {
+			return fmt.Errorf("mote scroll %s: %w", dir, err)
+		}
+	}
+	return fmt.Errorf("mote scroll %s: selector %q not found after %d scrolls", dir, opts.Selector, maxScrolls)
+}
+
+// WaitFor waits for a selector or text to appear or disappear via mote wait.
+// Exact CLI form: mote wait <sessionId> <idle | text "..." | absent "..." | selector> [--timeout <ms>] [--json]
+func (d *Driver) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
+	sid, err := d.ensureSession(ctx)
+	if err != nil {
+		return err
+	}
+	sel := strings.TrimSpace(opts.Selector)
+	txt := strings.TrimSpace(opts.Text)
+	if sel == "" && txt == "" {
+		return fmt.Errorf("mote wait_for requires selector or text")
+	}
+	state := strings.ToLower(strings.TrimSpace(opts.State))
+	if state == "" {
+		state = "visible"
+	}
+	timeoutMS := opts.TimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = 5000
+	}
+
+	target := sel
+	if target == "" {
+		target = txt
+	}
+
+	var args []string
+	switch state {
+	case "hidden":
+		args = []string{"wait", sid, "absent", target}
+	case "visible", "attached":
+		if sel == "" && txt != "" {
+			args = []string{"wait", sid, "text", txt}
+		} else {
+			args = []string{"wait", sid, sel}
+		}
+	default:
+		return fmt.Errorf("mote wait_for: invalid state %q (expected visible, hidden, or attached)", opts.State)
+	}
+	args = append(args, "--timeout", strconv.Itoa(timeoutMS), "--json")
+	if _, err := d.run(ctx, args...); err != nil {
+		return fmt.Errorf("mote wait %s %q: %w", state, target, err)
+	}
+	return nil
+}
+
+// DismissAlert dismisses a blocking native iOS/Android system alert via mote dismiss-alert.
+// Exact CLI form: mote dismiss-alert <sessionId> --json
+func (d *Driver) DismissAlert(ctx context.Context) error {
+	sid, err := d.ensureSession(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := d.run(ctx, "dismiss-alert", sid, "--json"); err != nil {
+		return fmt.Errorf("mote dismiss-alert: %w", err)
+	}
+	return nil
+}
+
+// Button presses a hardware or system button on the simulator.
+// Exact CLI forms:
+//   - home, back, app_switcher, rotate -> mote button <sessionId> <name> --settle --json
+//   - lock -> mote device lock <sessionId> --settle --json
+//   - unlock -> mote device unlock <sessionId> --settle --json
+func (d *Driver) Button(ctx context.Context, name string) error {
+	sid, err := d.ensureSession(ctx)
+	if err != nil {
+		return err
+	}
+	btn := strings.ToLower(strings.TrimSpace(name))
+	switch btn {
+	case "home", "back", "app_switcher", "rotate":
+		if _, err := d.run(ctx, "button", sid, btn, "--settle", "--json"); err != nil {
+			return fmt.Errorf("mote button %s: %w", btn, err)
+		}
+		return nil
+	case "lock", "unlock":
+		if _, err := d.run(ctx, "device", btn, sid, "--settle", "--json"); err != nil {
+			return fmt.Errorf("mote device %s: %w", btn, err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("mote button: unsupported button %q (expected home, back, app_switcher, rotate, lock, or unlock)", name)
+	}
+}
+
+// StatusBar overrides or clears the simulator status bar for deterministic visual baselines.
+// Exact CLI form: mote device status-bar <sessionId> override|clear|list [flags] --json
+func (d *Driver) StatusBar(ctx context.Context, opts driver.StatusBarOptions) error {
+	sid, err := d.ensureSession(ctx)
+	if err != nil {
+		return err
+	}
+	action := strings.ToLower(strings.TrimSpace(opts.Action))
+	if action == "" {
+		action = "override"
+	}
+	args := []string{"device", "status-bar", sid, action}
+	switch action {
+	case "clear", "list":
+		args = append(args, "--json")
+	case "override":
+		hasFlag := false
+		if strings.TrimSpace(opts.Time) != "" {
+			args = append(args, "--time", strings.TrimSpace(opts.Time))
+			hasFlag = true
+		}
+		if opts.BatteryLevel != nil {
+			args = append(args, "--battery-level", strconv.Itoa(*opts.BatteryLevel))
+			hasFlag = true
+		}
+		if opts.WifiBars != nil {
+			args = append(args, "--wifi-bars", strconv.Itoa(*opts.WifiBars))
+			hasFlag = true
+		}
+		if opts.CellularBars != nil {
+			args = append(args, "--cellular-bars", strconv.Itoa(*opts.CellularBars))
+			hasFlag = true
+		}
+		if !hasFlag {
+			// Default deterministic Apple/marketing status bar when no flags specified.
+			args = append(args, "--time", "9:41", "--battery-level", "100", "--wifi-bars", "3")
+		}
+		args = append(args, "--json")
+	default:
+		return fmt.Errorf("mote status_bar: invalid action %q (expected override, clear, or list)", opts.Action)
+	}
+	if _, err := d.run(ctx, args...); err != nil {
+		return fmt.Errorf("mote device status-bar %s: %w", action, err)
+	}
+	return nil
+}
+
+func formatFloat(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 // Close releases the leased mote session (if owned by this driver).

@@ -1,19 +1,27 @@
 package runner_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/butttons/rig/internal/config"
+	"github.com/butttons/rig/internal/mote"
 	"github.com/butttons/rig/internal/runner"
 	"github.com/butttons/rig/internal/sim"
+	"github.com/butttons/rig/internal/visual"
 	"github.com/butttons/rig/packs"
 )
 
@@ -372,5 +380,134 @@ func TestSerialFlowRunsActorsSeriallyWhileOtherFlowsParallelize(t *testing.T) {
 	}
 	if parallelMax.Load() < 2 {
 		t.Fatalf("expected parallel flow max in-flight >= 2, got %d", parallelMax.Load())
+	}
+}
+
+func makeRunnerPNG(t *testing.T, w, h int, topColor, bottomColor color.NRGBA) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		c := bottomColor
+		if y < h/2 {
+			c = topColor
+		}
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestRunnerMoteV06VerbsAndMaskRegions(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "mote.log")
+	basePNGPath := filepath.Join(tmp, "base.png")
+	actualPNGPath := filepath.Join(tmp, "actual.png")
+
+	white := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+	blue := color.NRGBA{R: 0, G: 120, B: 255, A: 255}
+	// Baseline and actual differ ONLY in the top half (simulated live map canvas).
+	basePNG := makeRunnerPNG(t, 20, 20, white, white)
+	actualPNG := makeRunnerPNG(t, 20, 20, blue, white)
+	if err := os.WriteFile(basePNGPath, basePNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(actualPNGPath, actualPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeMote := filepath.Join(tmp, "fake-mote")
+	script := `#!/bin/sh
+echo "$*" >> "` + logPath + `"
+cmd="$1"
+shift
+case "$cmd" in
+  lease) echo '{"sessionId":"sess_runner_v06"}' ;;
+  open|tap|fill|stop|swipe|scroll|wait|dismiss-alert|button|device) echo '{"ok":true}' ;;
+  snapshot) echo '{"elements":[{"ref":"@e1","text":"Radar Ready"}]}' ;;
+  screenshot)
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--out" ] || [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
+    done
+    cp "` + actualPNGPath + `" "$out"
+    echo '{"ok":true}'
+    ;;
+  *) echo "unexpected: $cmd" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(fakeMote, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baselinesDir := filepath.Join(tmp, "baselines")
+	outDir := filepath.Join(tmp, "out")
+	if err := os.MkdirAll(filepath.Join(baselinesDir, "mobile.radar"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baselinesDir, "mobile.radar", "home.png"), basePNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Driver = "mote"
+	cfg.Actors["default"] = config.ActorConfig{}
+
+	flow := &config.Flow{
+		ID: "mobile.radar",
+		Steps: []config.StepSpec{
+			{Kind: "mote.status_bar"},
+			{Kind: "mote.dismiss_alert"},
+			{Kind: "mote.visit", URL: "myapp://radar"},
+			{Kind: "ui.swipe", Direction: "up"},
+			{Kind: "mote.scroll", Direction: "down", Amount: 0.5},
+			{Kind: "ui.wait_for", Text: "Radar Ready", TimeoutMS: 2000},
+			{Kind: "mote.button", Button: "home"},
+			{
+				Kind:        "mote.screenshot",
+				State:       "home",
+				MaskRegions: []config.MaskSpec{{X: 0, Y: 0, Width: 20, Height: 10}},
+			},
+		},
+	}
+
+	rep, err := runner.Run(context.Background(), runner.Options{
+		Config: cfg,
+		Flows:  []*config.Flow{flow},
+		Mote:   &mote.Options{Bin: fakeMote, Platform: "ios"},
+		Visual: visual.NewStore(baselinesDir, outDir),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Passed != 1 || rep.Failed != 0 {
+		t.Fatalf("expected masked mobile flow to pass, got %+v", rep)
+	}
+	if rep.Visual == nil || rep.Visual.Matched != 1 {
+		t.Fatalf("expected visual match=1, got %+v", rep.Visual)
+	}
+
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(logBytes)
+	for _, want := range []string{
+		"device status-bar sess_runner_v06 override --time 9:41 --battery-level 100 --wifi-bars 3 --json",
+		"dismiss-alert sess_runner_v06 --json",
+		"open sess_runner_v06 myapp://radar --json",
+		"swipe sess_runner_v06 0.5 0.78 0.5 0.22 --settle --json",
+		"scroll sess_runner_v06 down 0.5 --settle --json",
+		"wait sess_runner_v06 text Radar Ready --timeout 2000 --json",
+		"button sess_runner_v06 home --settle --json",
+		"stop sess_runner_v06 --json",
+	} {
+		if !strings.Contains(logStr, want) {
+			t.Errorf("expected %q in mote log:\n%s", want, logStr)
+		}
 	}
 }

@@ -40,8 +40,20 @@ var (
 		"cdp.hover": true, "cdp.select_option": true, "cdp.wait_for": true,
 		"cdp.assert_text": true, "cdp.assert_url": true, "cdp.eval": true,
 		"cdp.set_storage": true,
+		"mote.visit": true, "mote.click": true, "mote.fill": true,
+		"mote.expect_visible": true, "mote.check_invariants": true, "mote.screenshot": true,
+		"mote.swipe": true, "mote.scroll": true, "mote.wait_for": true,
+		"mote.dismiss_alert": true, "mote.button": true, "mote.status_bar": true,
+		"ui.visit": true, "ui.click": true, "ui.fill": true,
+		"ui.expect_visible": true, "ui.check_invariants": true, "ui.screenshot": true,
+		"ui.swipe": true, "ui.scroll": true, "ui.wait_for": true,
+		"ui.dismiss_alert": true, "ui.button": true, "ui.status_bar": true,
 	}
-	validModifiers = map[string]bool{"meta": true, "cmd": true, "command": true, "control": true, "ctrl": true, "shift": true, "alt": true}
+	validModifiers       = map[string]bool{"meta": true, "cmd": true, "command": true, "control": true, "ctrl": true, "shift": true, "alt": true}
+	validSwipeDirs       = map[string]bool{"up": true, "down": true, "left": true, "right": true}
+	validScrollDirs      = map[string]bool{"": true, "up": true, "down": true, "left": true, "right": true, "top": true, "bottom": true, "refresh": true}
+	validButtons         = map[string]bool{"home": true, "back": true, "app_switcher": true, "rotate": true, "lock": true, "unlock": true}
+	validStatusBarAction = map[string]bool{"": true, "override": true, "clear": true, "list": true}
 )
 
 // ValidateConfig validates a rig.jsonc Config.
@@ -365,7 +377,7 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 				File:    file,
 				Pointer: ptr + "/kind",
 				Message: fmt.Sprintf("unknown step kind %q", st.Kind),
-				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.visit, cdp.click, cdp.fill, cdp.expect_visible, cdp.check_invariants, cdp.screenshot, cdp.press_key, cdp.upload_file, cdp.emulate_media, cdp.hover, cdp.select_option, cdp.wait_for, cdp.assert_text, cdp.assert_url, cdp.eval, cdp.set_storage",
+				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.*, mote.*, ui.* (see `rig schema flow`)",
 			})
 			continue
 		}
@@ -413,25 +425,81 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 			if st.Left == nil || st.Right == nil {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr, Message: "parity step requires both left and right sides", Hint: "provide left and right objects comparing two surfaces (e.g. api and mcp)"})
 			}
-		case "cdp.visit":
+		case "cdp.visit", "mote.visit", "ui.visit":
 			if st.URL == "" && (st.Surface == "" || st.Path == "") {
-				errs = append(errs, ValidationError{File: file, Pointer: ptr, Message: "cdp.visit requires either url or surface+path", Hint: `set "url": "http://127.0.0.1:3000/" or "surface": "web", "path": "/"`})
+				errs = append(errs, ValidationError{File: file, Pointer: ptr, Message: st.Kind + " requires either url or surface+path", Hint: `set "url": "http://127.0.0.1:3000/" or "surface": "web", "path": "/"`})
 			}
 			if st.ColorScheme != "" && st.ColorScheme != "light" && st.ColorScheme != "dark" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/color_scheme", Message: fmt.Sprintf("invalid color_scheme %q", st.ColorScheme), Hint: `use "light" or "dark"`})
 			}
-		case "cdp.click", "cdp.expect_visible", "cdp.hover":
+		case "cdp.click", "cdp.expect_visible", "cdp.hover", "mote.click", "mote.expect_visible", "ui.click", "ui.expect_visible":
 			if st.Selector == "" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: st.Kind + " requires selector", Hint: `set "selector": "#submit-btn"`})
 			}
-		case "cdp.fill":
+		case "cdp.fill", "mote.fill", "ui.fill":
 			if st.Selector == "" {
-				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: "cdp.fill requires selector", Hint: `set "selector": "input[name=email]"`})
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: st.Kind + " requires selector", Hint: `set "selector": "input[name=email]"`})
 			}
-		case "cdp.screenshot":
+		case "cdp.screenshot", "mote.screenshot", "ui.screenshot":
 			if st.State == "" {
-				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/state", Message: "cdp.screenshot requires state", Hint: `set "state": "dashboard-light"`})
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/state", Message: st.Kind + " requires state", Hint: `set "state": "dashboard-light"`})
 			}
+			for j, m := range st.MaskRegions {
+				mptr := fmt.Sprintf("%s/mask_regions/%d", ptr, j)
+				if m.X < 0 || m.Y < 0 {
+					errs = append(errs, ValidationError{File: file, Pointer: mptr, Message: "mask_regions x and y must be >= 0", Hint: `set non-negative integer coordinates`})
+				}
+				if m.Width < 1 || m.Height < 1 {
+					errs = append(errs, ValidationError{File: file, Pointer: mptr, Message: "mask_regions width and height must be >= 1", Hint: `set positive integer width and height`})
+				}
+			}
+			for j, m := range st.Masks {
+				mptr := fmt.Sprintf("%s/masks/%d", ptr, j)
+				if m.X < 0 || m.Y < 0 {
+					errs = append(errs, ValidationError{File: file, Pointer: mptr, Message: "masks x and y must be >= 0", Hint: `set non-negative integer coordinates`})
+				}
+				if m.Width < 1 || m.Height < 1 {
+					errs = append(errs, ValidationError{File: file, Pointer: mptr, Message: "masks width and height must be >= 1", Hint: `set positive integer width and height`})
+				}
+			}
+		case "mote.swipe", "ui.swipe":
+			hasCoords := st.X1 != nil && st.Y1 != nil && st.X2 != nil && st.Y2 != nil
+			anyCoord := st.X1 != nil || st.Y1 != nil || st.X2 != nil || st.Y2 != nil
+			if anyCoord && !hasCoords {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr, Message: st.Kind + " requires all four coordinates (x1, y1, x2, y2) when using coordinates", Hint: `provide x1, y1, x2, and y2 or use direction`})
+			}
+			if !hasCoords && !validSwipeDirs[strings.ToLower(strings.TrimSpace(st.Direction))] {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/direction", Message: fmt.Sprintf("invalid swipe direction %q", st.Direction), Hint: `use "up", "down", "left", or "right" (or provide x1, y1, x2, y2)`})
+			}
+			if st.DurationMS < 0 {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/duration_ms", Message: fmt.Sprintf("duration_ms %d must be >= 0", st.DurationMS), Hint: `set "duration_ms": 300`})
+			}
+		case "mote.scroll", "ui.scroll":
+			if !validScrollDirs[strings.ToLower(strings.TrimSpace(st.Direction))] {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/direction", Message: fmt.Sprintf("invalid scroll direction %q", st.Direction), Hint: `use up, down, left, right, top, bottom, or refresh`})
+			}
+			if st.Amount < 0 || st.Amount > 1 {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/amount", Message: fmt.Sprintf("scroll amount %v must be between 0 and 1", st.Amount), Hint: `set "amount": 0.6`})
+			}
+		case "mote.button", "ui.button":
+			if !validButtons[strings.ToLower(strings.TrimSpace(st.Button))] {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/button", Message: fmt.Sprintf("invalid button %q", st.Button), Hint: `use home, back, app_switcher, rotate, lock, or unlock`})
+			}
+		case "mote.status_bar", "ui.status_bar":
+			if !validStatusBarAction[strings.ToLower(strings.TrimSpace(st.Action))] {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/action", Message: fmt.Sprintf("invalid status_bar action %q", st.Action), Hint: `use "override", "clear", or "list"`})
+			}
+			if st.BatteryLevel != nil && (*st.BatteryLevel < 0 || *st.BatteryLevel > 100) {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/battery_level", Message: fmt.Sprintf("battery_level %d must be between 0 and 100", *st.BatteryLevel), Hint: `set "battery_level": 100`})
+			}
+			if st.WifiBars != nil && (*st.WifiBars < 0 || *st.WifiBars > 3) {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/wifi_bars", Message: fmt.Sprintf("wifi_bars %d must be between 0 and 3", *st.WifiBars), Hint: `set "wifi_bars": 3`})
+			}
+			if st.CellularBars != nil && (*st.CellularBars < 0 || *st.CellularBars > 4) {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/cellular_bars", Message: fmt.Sprintf("cellular_bars %d must be between 0 and 4", *st.CellularBars), Hint: `set "cellular_bars": 4`})
+			}
+		case "mote.dismiss_alert", "ui.dismiss_alert", "mote.check_invariants", "ui.check_invariants":
+			// no required fields
 		case "cdp.press_key":
 			if st.Key == "" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/key", Message: "cdp.press_key requires key", Hint: `set "key": "Enter" or "Escape"`})
@@ -470,9 +538,9 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 			if st.Value == "" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/value", Message: "cdp.select_option requires value", Hint: `set "value": "us"`})
 			}
-		case "cdp.wait_for":
+		case "cdp.wait_for", "mote.wait_for", "ui.wait_for":
 			if st.Selector == "" && st.Text == "" {
-				errs = append(errs, ValidationError{File: file, Pointer: ptr, Message: "cdp.wait_for requires selector or text", Hint: `set "selector": "#modal" or "text": "Saved"`})
+				errs = append(errs, ValidationError{File: file, Pointer: ptr, Message: st.Kind + " requires selector or text", Hint: `set "selector": "#modal" or "text": "Saved"`})
 			}
 			if st.State != "" && st.State != "visible" && st.State != "hidden" && st.State != "attached" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/state", Message: fmt.Sprintf("invalid wait_for state %q", st.State), Hint: `use "visible", "hidden", or "attached"`})

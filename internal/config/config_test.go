@@ -115,3 +115,56 @@ func TestValidateCDPv04Verbs(t *testing.T) {
 		t.Fatalf("expected >=14 errors for invalid v0.4 flow, got %d: %v", len(errs), errs)
 	}
 }
+
+func TestValidateMoteV06VerbsAndMasks(t *testing.T) {
+	x1, y1, x2, y2 := 0.5, 0.8, 0.5, 0.2
+	batt, wifi, cell := 100, 3, 4
+	valid := &Flow{
+		ID: "mote.v06.valid",
+		Steps: []StepSpec{
+			{Kind: "mote.status_bar", Action: "override", Time: "9:41", BatteryLevel: &batt, WifiBars: &wifi, CellularBars: &cell},
+			{Kind: "mote.dismiss_alert"},
+			{Kind: "mote.visit", URL: "myapp://radar"},
+			{Kind: "mote.swipe", Direction: "up", DurationMS: 250},
+			{Kind: "ui.swipe", X1: &x1, Y1: &y1, X2: &x2, Y2: &y2},
+			{Kind: "mote.scroll", Direction: "down", Amount: 0.6, Selector: "Passport"},
+			{Kind: "ui.wait_for", Text: "Radar Ready", State: "visible", TimeoutMS: 3000},
+			{Kind: "mote.button", Button: "home"},
+			{Kind: "ui.button", Button: "lock"},
+			{
+				Kind:  "mote.screenshot",
+				State: "radar-default",
+				MaskRegions: []MaskSpec{
+					{X: 0, Y: 0, Width: 390, Height: 300},
+				},
+			},
+			{
+				Kind:  "ui.screenshot",
+				State: "passport-globe",
+				Masks: []MaskSpec{
+					{X: 0, Y: 100, Width: 390, Height: 260},
+				},
+			},
+		},
+	}
+	if errs := ValidateFlow("mote-valid.flow.jsonc", valid, nil); len(errs) != 0 {
+		t.Fatalf("expected 0 errors for valid v0.6 mote flow, got %v", errs)
+	}
+
+	badBatt, badWifi, badCell := 120, 5, -1
+	invalid := &Flow{
+		ID: "mote.v06.invalid",
+		Steps: []StepSpec{
+			{Kind: "mote.swipe", Direction: "diagonal", DurationMS: -5},
+			{Kind: "ui.swipe", X1: &x1},
+			{Kind: "mote.scroll", Direction: "diagonal", Amount: 1.5},
+			{Kind: "mote.button", Button: "eject"},
+			{Kind: "mote.status_bar", Action: "freeze", BatteryLevel: &badBatt, WifiBars: &badWifi, CellularBars: &badCell},
+			{Kind: "mote.screenshot", State: "bad", MaskRegions: []MaskSpec{{X: -1, Y: 0, Width: 0, Height: 10}}},
+		},
+	}
+	errs := ValidateFlow("mote-invalid.flow.jsonc", invalid, nil)
+	if len(errs) < 11 {
+		t.Fatalf("expected >=11 errors for invalid v0.6 mote flow, got %d: %v", len(errs), errs)
+	}
+}

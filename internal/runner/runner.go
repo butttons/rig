@@ -111,19 +111,28 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	itemNeedsUI := make([]bool, len(items))
+	itemNeedsMote := make([]bool, len(items))
 	needsUI := false
 	for i, it := range items {
 		for _, st := range it.flow.Steps {
-			if strings.HasPrefix(st.Kind, "cdp.") {
+			if isUIStep(st.Kind) {
 				itemNeedsUI[i] = true
 				needsUI = true
-				break
+			}
+			if strings.HasPrefix(st.Kind, "mote.") {
+				itemNeedsMote[i] = true
 			}
 		}
 	}
 
 	useMote := cfg.Driver == "mote"
-	needsCDP := needsUI && !useMote
+	needsCDP := false
+	for i := range items {
+		if itemNeedsUI[i] && !useMote && !itemNeedsMote[i] {
+			needsCDP = true
+			break
+		}
+	}
 
 	// Launch headless Chromium asynchronously so non-CDP flows (http, mcp, parity, sim.*)
 	// run immediately at t=0 in parallel with browser startup.
@@ -156,7 +165,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	var moteOpts *mote.Options
-	if useMote {
+	anyMote := useMote
+	if !anyMote {
+		for _, nm := range itemNeedsMote {
+			if nm {
+				anyMote = true
+				break
+			}
+		}
+	}
+	if anyMote {
 		mo := moteOptsFromConfig(cfg.Mote)
 		if opts.Mote != nil {
 			mo = *opts.Mote
@@ -219,7 +237,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	execIdx := func(idx int) {
 		var curBrowser *cdp.Browser
 		var curBrowserErr error
-		if itemNeedsUI[idx] && needsCDP {
+		if itemNeedsUI[idx] && needsCDP && !itemNeedsMote[idx] {
 			// Wait for browser startup before occupying a worker slot so non-CDP flows
 			// can drain concurrently while Chromium is booting.
 			curBrowser, curBrowserErr = getBrowser()
@@ -397,8 +415,8 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 			stepLabel = fmt.Sprintf("step[%d](%s)", i, step.Kind)
 		}
 		res.StepsRun = i + 1
-		if strings.HasPrefix(step.Kind, "cdp.") && ui == nil {
-			if moteOpts != nil {
+		if isUIStep(step.Kind) && ui == nil {
+			if moteOpts != nil && (cfg.Driver == "mote" || strings.HasPrefix(step.Kind, "mote.")) {
 				md, err := mote.New(*moteOpts)
 				if err != nil {
 					res.Passed = false
@@ -573,7 +591,7 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		}
 		return nil
 
-	case "cdp.visit":
+	case "cdp.visit", "mote.visit", "ui.visit":
 		targetURL := renderActorString(step.URL, actorName, actor)
 		if targetURL == "" {
 			surf, ok := cfg.Surfaces[step.Surface]
@@ -604,16 +622,16 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		}
 		return nil
 
-	case "cdp.click":
+	case "cdp.click", "mote.click", "ui.click":
 		return ui.Click(ctx, renderActorString(step.Selector, actorName, actor))
 
-	case "cdp.fill":
+	case "cdp.fill", "mote.fill", "ui.fill":
 		return ui.Fill(ctx, renderActorString(step.Selector, actorName, actor), renderActorString(step.Value, actorName, actor))
 
-	case "cdp.expect_visible":
+	case "cdp.expect_visible", "mote.expect_visible", "ui.expect_visible":
 		return ui.AssertVisible(ctx, renderActorString(step.Selector, actorName, actor))
 
-	case "cdp.check_invariants":
+	case "cdp.check_invariants", "mote.check_invariants", "ui.check_invariants":
 		failures, err := ui.CheckInvariants(ctx)
 		if err != nil {
 			return err
@@ -623,7 +641,7 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		}
 		return nil
 
-	case "cdp.screenshot":
+	case "cdp.screenshot", "mote.screenshot", "ui.screenshot":
 		invs, err := ui.CheckInvariants(ctx)
 		if err != nil {
 			return err
@@ -640,6 +658,9 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			dOpts.Tolerance = *step.Tolerance
 		}
 		for _, m := range step.Masks {
+			dOpts.Masks = append(dOpts.Masks, visual.MaskRegion{X: m.X, Y: m.Y, Width: m.Width, Height: m.Height})
+		}
+		for _, m := range step.MaskRegions {
 			dOpts.Masks = append(dOpts.Masks, visual.MaskRegion{X: m.X, Y: m.Y, Width: m.Width, Height: m.Height})
 		}
 		state := renderActorString(step.State, actorName, actor)
@@ -706,16 +727,74 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		}
 		return bd.SelectOption(ctx, renderActorString(step.Selector, actorName, actor), renderActorString(step.Value, actorName, actor))
 
-	case "cdp.wait_for":
-		bd, err := requireBrowserDriver(ui, step.Kind)
-		if err != nil {
-			return err
-		}
-		return bd.WaitFor(ctx, driver.WaitForOptions{
+	case "cdp.wait_for", "mote.wait_for", "ui.wait_for":
+		waitOpts := driver.WaitForOptions{
 			Selector:  renderActorString(step.Selector, actorName, actor),
 			Text:      renderActorString(step.Text, actorName, actor),
 			State:     step.State,
 			TimeoutMS: step.TimeoutMS,
+		}
+		if md, ok := ui.(driver.MobileDriver); ok {
+			return md.WaitFor(ctx, waitOpts)
+		}
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.WaitFor(ctx, waitOpts)
+
+	case "mote.swipe", "ui.swipe":
+		md, err := requireMobileDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		sw := driver.SwipeOptions{
+			Direction:  renderActorString(step.Direction, actorName, actor),
+			Selector:   renderActorString(step.Selector, actorName, actor),
+			DurationMS: step.DurationMS,
+		}
+		if step.X1 != nil && step.Y1 != nil && step.X2 != nil && step.Y2 != nil {
+			sw.X1, sw.Y1, sw.X2, sw.Y2 = *step.X1, *step.Y1, *step.X2, *step.Y2
+			sw.HasCoords = true
+		}
+		return md.Swipe(ctx, sw)
+
+	case "mote.scroll", "ui.scroll":
+		md, err := requireMobileDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return md.Scroll(ctx, driver.ScrollOptions{
+			Direction: renderActorString(step.Direction, actorName, actor),
+			Amount:    step.Amount,
+			Selector:  renderActorString(step.Selector, actorName, actor),
+		})
+
+	case "mote.dismiss_alert", "ui.dismiss_alert":
+		md, err := requireMobileDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return md.DismissAlert(ctx)
+
+	case "mote.button", "ui.button":
+		md, err := requireMobileDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return md.Button(ctx, renderActorString(step.Button, actorName, actor))
+
+	case "mote.status_bar", "ui.status_bar":
+		md, err := requireMobileDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return md.StatusBar(ctx, driver.StatusBarOptions{
+			Action:       renderActorString(step.Action, actorName, actor),
+			Time:         renderActorString(step.Time, actorName, actor),
+			BatteryLevel: step.BatteryLevel,
+			WifiBars:     step.WifiBars,
+			CellularBars: step.CellularBars,
 		})
 
 	case "cdp.assert_text":
@@ -791,12 +870,24 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 	}
 }
 
+func isUIStep(kind string) bool {
+	return strings.HasPrefix(kind, "cdp.") || strings.HasPrefix(kind, "mote.") || strings.HasPrefix(kind, "ui.")
+}
+
 func requireBrowserDriver(ui driver.UIDriver, kind string) (driver.BrowserDriver, error) {
 	bd, ok := ui.(driver.BrowserDriver)
 	if !ok {
 		return nil, fmt.Errorf("%s requires a browser driver (CDP); current driver does not support browser-only verbs", kind)
 	}
 	return bd, nil
+}
+
+func requireMobileDriver(ui driver.UIDriver, kind string) (driver.MobileDriver, error) {
+	md, ok := ui.(driver.MobileDriver)
+	if !ok {
+		return nil, fmt.Errorf("%s requires a mobile driver (mote); set \"driver\": \"mote\" in rig.jsonc", kind)
+	}
+	return md, nil
 }
 
 func resolveUploadFile(p, flowDir, baseDir string) (string, error) {

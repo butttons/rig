@@ -117,13 +117,29 @@ func CompareImages(baseImg, actImg image.Image, opts DiffOptions) (*DiffResult, 
 	bPix, bStride := baseRGBA.Pix, baseRGBA.Stride
 	aPix, aStride := actRGBA.Pix, actRGBA.Stride
 
+	// Pre-filter active masks per row so unmasked scanlines execute with zero
+	// mask checks inside the tight per-pixel loop.
+	var rowMasks []MaskRegion
+	if hasMasks {
+		rowMasks = make([]MaskRegion, 0, len(opts.Masks))
+	}
+
 	for y := 0; y < h; y++ {
+		if hasMasks {
+			rowMasks = rowMasks[:0]
+			for _, m := range opts.Masks {
+				if y >= m.Y && y < m.Y+m.Height {
+					rowMasks = append(rowMasks, m)
+				}
+			}
+		}
 		bRow := y * bStride
 		aRow := y * aStride
 		inBaseY := y < bH
 		inActY := y < aH
+		hasRowMasks := len(rowMasks) > 0
 		for x := 0; x < w; x++ {
-			if hasMasks && isMasked(opts.Masks, x, y) {
+			if hasRowMasks && isMaskedX(rowMasks, x) {
 				continue
 			}
 			if !inBaseY || !inActY || x >= bW || x >= aW {
@@ -158,14 +174,23 @@ func CompareImages(baseImg, actImg image.Image, opts DiffOptions) (*DiffResult, 
 	dPix, dStride := diff.Pix, diff.Stride
 
 	for y := 0; y < h; y++ {
+		if hasMasks {
+			rowMasks = rowMasks[:0]
+			for _, m := range opts.Masks {
+				if y >= m.Y && y < m.Y+m.Height {
+					rowMasks = append(rowMasks, m)
+				}
+			}
+		}
 		bRow := y * bStride
 		aRow := y * aStride
 		dRow := y * dStride
 		inBaseY := y < bH
 		inActY := y < aH
+		hasRowMasks := len(rowMasks) > 0
 		for x := 0; x < w; x++ {
 			dOff := dRow + x*4
-			if hasMasks && isMasked(opts.Masks, x, y) {
+			if hasRowMasks && isMaskedX(rowMasks, x) {
 				if inActY && x < aW {
 					aOff := aRow + x*4
 					gray := uint8((int(aPix[aOff]) + int(aPix[aOff+1]) + int(aPix[aOff+2])) / 3)
@@ -243,9 +268,9 @@ func toNRGBA(src image.Image) *image.NRGBA {
 	return dst
 }
 
-func isMasked(masks []MaskRegion, x, y int) bool {
+func isMaskedX(masks []MaskRegion, x int) bool {
 	for _, m := range masks {
-		if m.contains(x, y) {
+		if x >= m.X && x < m.X+m.Width {
 			return true
 		}
 	}
