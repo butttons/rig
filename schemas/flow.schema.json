@@ -36,7 +36,13 @@
               "sim.assert_ledger",
               "http",
               "mcp",
-              "parity"
+              "parity",
+              "cdp.visit",
+              "cdp.click",
+              "cdp.fill",
+              "cdp.expect_visible",
+              "cdp.check_invariants",
+              "cdp.screenshot"
             ]
           },
           "pack": { "type": "string" },
@@ -56,6 +62,39 @@
           "arguments": { "type": "object" },
           "left": { "type": "object" },
           "right": { "type": "object" },
+          "url": { "type": "string" },
+          "selector": { "type": "string" },
+          "value": { "type": "string" },
+          "viewport": {
+            "type": "object",
+            "required": ["width", "height"],
+            "additionalProperties": false,
+            "properties": {
+              "width": { "type": "integer", "minimum": 1 },
+              "height": { "type": "integer", "minimum": 1 },
+              "device_scale_factor": { "type": "number", "minimum": 0.5 },
+              "mobile": { "type": "boolean" }
+            }
+          },
+          "color_scheme": { "type": "string", "enum": ["light", "dark"] },
+          "allow_external": { "type": "boolean" },
+          "state": { "type": "string" },
+          "full_page": { "type": "boolean" },
+          "tolerance": { "type": "integer", "minimum": 0, "maximum": 255 },
+          "masks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["x", "y", "width", "height"],
+              "additionalProperties": false,
+              "properties": {
+                "x": { "type": "integer", "minimum": 0 },
+                "y": { "type": "integer", "minimum": 0 },
+                "width": { "type": "integer", "minimum": 1 },
+                "height": { "type": "integer", "minimum": 1 }
+              }
+            }
+          },
           "expect": {
             "type": "object",
             "additionalProperties": false,

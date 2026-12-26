@@ -13,15 +13,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/butttons/rig/internal/cdp"
 	"github.com/butttons/rig/internal/config"
+	"github.com/butttons/rig/internal/driver"
 	"github.com/butttons/rig/internal/sim"
+	"github.com/butttons/rig/internal/visual"
 )
 
 // Options configures a matrix flow run.
 type Options struct {
 	Config      *config.Config
 	Flows       []*config.Flow
-	Sim         *sim.Engine // optional in-process simulator (cloned per worker for <1ms isolation)
+	Sim         *sim.Engine    // optional in-process simulator (cloned per worker for <1ms isolation)
+	Browser     *cdp.Browser   // optional pre-launched Chromium instance (auto-launched if nil and any flow uses cdp.*)
+	Visual      *visual.Store  // optional visual diff store (defaults to rig/baselines & .rig/out)
 	FlowFilter  string
 	ActorFilter string
 	Concurrency int
@@ -53,12 +58,13 @@ type FailureCluster struct {
 
 // Report summarizes the full matrix execution.
 type Report struct {
-	Total      int              `json:"total"`
-	Passed     int              `json:"passed"`
-	Failed     int              `json:"failed"`
-	DurationMS int64            `json:"duration_ms"`
-	Results    []CaseResult     `json:"results"`
-	Clusters   []FailureCluster `json:"clusters,omitempty"`
+	Total      int               `json:"total"`
+	Passed     int               `json:"passed"`
+	Failed     int               `json:"failed"`
+	DurationMS int64             `json:"duration_ms"`
+	Results    []CaseResult      `json:"results"`
+	Clusters   []FailureCluster  `json:"clusters,omitempty"`
+	Visual     *visual.RunReport `json:"visual,omitempty"`
 }
 
 type workItem struct {
@@ -93,6 +99,36 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return &Report{DurationMS: time.Since(start).Milliseconds()}, nil
 	}
 
+	needsCDP := false
+	for _, it := range items {
+		for _, st := range it.flow.Steps {
+			if strings.HasPrefix(st.Kind, "cdp.") {
+				needsCDP = true
+				break
+			}
+		}
+		if needsCDP {
+			break
+		}
+	}
+
+	browser := opts.Browser
+	var browserLaunchErr error
+	if needsCDP && browser == nil {
+		b, err := cdp.Launch(ctx, cdp.Options{MaxTabs: concurrency})
+		if err != nil {
+			browserLaunchErr = err
+		} else {
+			browser = b
+			defer browser.Close()
+		}
+	}
+
+	visStore := opts.Visual
+	if visStore == nil && needsCDP {
+		visStore = visual.NewStore("", "")
+	}
+
 	workerCount := concurrency
 	if workerCount > len(items) {
 		workerCount = len(items)
@@ -125,7 +161,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				if localSim != nil && baseSnap != "" {
 					_ = localSim.Restore(baseSnap)
 				}
-				results[idx] = runOne(ctx, cfg, client, localSim, items[idx])
+				results[idx] = runOne(ctx, cfg, client, localSim, browser, browserLaunchErr, visStore, items[idx])
 			}
 		}()
 	}
@@ -135,6 +171,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		Total:      len(results),
 		DurationMS: time.Since(start).Milliseconds(),
 		Results:    results,
+	}
+	if visStore != nil {
+		vr := visStore.BuildReport()
+		if vr.TotalFrames > 0 {
+			_ = visStore.SaveReport(vr)
+			rep.Visual = vr
+		}
 	}
 	clusterMap := map[string]*FailureCluster{}
 	for _, r := range results {
@@ -194,7 +237,7 @@ func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilt
 	return items
 }
 
-func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, item workItem) CaseResult {
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, browser *cdp.Browser, browserLaunchErr error, visStore *visual.Store, item workItem) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		FlowID: item.flow.ID,
@@ -205,13 +248,45 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		Passed: true,
 	}
 
+	var ui driver.UIDriver
+	defer func() {
+		if ui != nil {
+			_ = ui.Close()
+		}
+	}()
+
 	for i, step := range item.flow.Steps {
 		stepLabel := step.Name
 		if stepLabel == "" {
 			stepLabel = fmt.Sprintf("step[%d](%s)", i, step.Kind)
 		}
 		res.StepsRun = i + 1
-		if err := execStep(ctx, cfg, client, localSim, item.actorName, item.actor, step); err != nil {
+		if strings.HasPrefix(step.Kind, "cdp.") && ui == nil {
+			if browserLaunchErr != nil {
+				res.Passed = false
+				res.FailedAt = stepLabel
+				res.RootCause = browserLaunchErr.Error()
+				res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
+				break
+			}
+			if browser == nil {
+				res.Passed = false
+				res.FailedAt = stepLabel
+				res.RootCause = "no CDP browser available"
+				res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
+				break
+			}
+			pg, err := browser.NewPage(ctx)
+			if err != nil {
+				res.Passed = false
+				res.FailedAt = stepLabel
+				res.RootCause = err.Error()
+				res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
+				break
+			}
+			ui = pg
+		}
+		if err := execStep(ctx, cfg, client, localSim, ui, visStore, item.flow.ID, item.actorName, item.actor, step); err != nil {
 			res.Passed = false
 			res.FailedAt = stepLabel
 			res.RootCause = err.Error()
@@ -223,7 +298,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 	return res
 }
 
-func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, actorName string, actor config.ActorConfig, step config.StepSpec) error {
+func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, ui driver.UIDriver, visStore *visual.Store, flowID, actorName string, actor config.ActorConfig, step config.StepSpec) error {
 	switch step.Kind {
 	case "sim.seed":
 		if localSim == nil {
@@ -310,9 +385,107 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		}
 		return nil
 
+	case "cdp.visit":
+		targetURL := renderActorString(step.URL, actorName, actor)
+		if targetURL == "" {
+			surf, ok := cfg.Surfaces[step.Surface]
+			if !ok {
+				return fmt.Errorf("unknown surface %q", step.Surface)
+			}
+			targetURL = strings.TrimRight(surf.BaseURL, "/") + "/" + strings.TrimLeft(renderActorString(step.Path, actorName, actor), "/")
+		}
+		var vp *driver.Viewport
+		if step.Viewport != nil {
+			vp = &driver.Viewport{
+				Width:             step.Viewport.Width,
+				Height:            step.Viewport.Height,
+				DeviceScaleFactor: step.Viewport.DeviceScaleFactor,
+				Mobile:            step.Viewport.Mobile,
+			}
+		}
+		vRes, err := ui.Visit(ctx, targetURL, driver.VisitOptions{
+			Viewport:      vp,
+			ColorScheme:   step.ColorScheme,
+			AllowExternal: step.AllowExternal,
+		})
+		if err != nil {
+			return err
+		}
+		if len(vRes.Failures) > 0 {
+			return formatInvariantFailures(vRes.Failures)
+		}
+		return nil
+
+	case "cdp.click":
+		return ui.Click(ctx, renderActorString(step.Selector, actorName, actor))
+
+	case "cdp.fill":
+		return ui.Fill(ctx, renderActorString(step.Selector, actorName, actor), renderActorString(step.Value, actorName, actor))
+
+	case "cdp.expect_visible":
+		return ui.AssertVisible(ctx, renderActorString(step.Selector, actorName, actor))
+
+	case "cdp.check_invariants":
+		failures, err := ui.CheckInvariants(ctx)
+		if err != nil {
+			return err
+		}
+		if len(failures) > 0 {
+			return formatInvariantFailures(failures)
+		}
+		return nil
+
+	case "cdp.screenshot":
+		invs, err := ui.CheckInvariants(ctx)
+		if err != nil {
+			return err
+		}
+		pngBytes, err := ui.Screenshot(ctx, driver.ScreenshotOptions{FullPage: step.FullPage})
+		if err != nil {
+			return err
+		}
+		if visStore == nil {
+			visStore = visual.NewStore("", "")
+		}
+		var dOpts visual.DiffOptions
+		if step.Tolerance != nil {
+			dOpts.Tolerance = *step.Tolerance
+		}
+		for _, m := range step.Masks {
+			dOpts.Masks = append(dOpts.Masks, visual.MaskRegion{X: m.X, Y: m.Y, Width: m.Width, Height: m.Height})
+		}
+		state := renderActorString(step.State, actorName, actor)
+		fr, err := visStore.Record(flowID, state, actorName, pngBytes, invs, dOpts)
+		if err != nil {
+			return err
+		}
+		if len(invs) > 0 {
+			return formatInvariantFailures(invs)
+		}
+		if fr.Status == "changed" {
+			return fmt.Errorf("visual diff on %s/%s: %.2f%% changed (%d px); run `rig diff --open` or `rig bless %s/%s`",
+				flowID, state, fr.ChangedPercent, fr.ChangedPixels, flowID, state)
+		}
+		if fr.Status == "error" {
+			return fmt.Errorf("visual diff error on %s/%s: %s", flowID, state, fr.Error)
+		}
+		return nil
+
 	default:
 		return fmt.Errorf("unsupported step kind %q", step.Kind)
 	}
+}
+
+func formatInvariantFailures(failures []driver.InvariantFailure) error {
+	parts := make([]string, 0, len(failures))
+	for _, f := range failures {
+		if f.Detail != "" {
+			parts = append(parts, fmt.Sprintf("%s: %s (%s)", f.Rule, f.Message, f.Detail))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s: %s", f.Rule, f.Message))
+		}
+	}
+	return fmt.Errorf("invariant violation(s): %s", strings.Join(parts, "; "))
 }
 
 func evalParitySide(ctx context.Context, cfg *config.Config, client *http.Client, actorName string, actor config.ActorConfig, side *config.ParitySide) (bool, string, error) {

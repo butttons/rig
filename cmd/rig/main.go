@@ -8,22 +8,26 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/butttons/rig/internal/cdp"
 	"github.com/butttons/rig/internal/config"
 	"github.com/butttons/rig/internal/guide"
 	"github.com/butttons/rig/internal/pgproxy"
 	"github.com/butttons/rig/internal/runner"
 	"github.com/butttons/rig/internal/sim"
+	"github.com/butttons/rig/internal/visual"
 	"github.com/butttons/rig/packs"
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.1.0-phase1"
+const version = "0.2.0-phase2"
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))
@@ -53,6 +57,10 @@ func runCLI(args []string) int {
 		return cmdUp(args[1:])
 	case "run":
 		return cmdRun(args[1:])
+	case "diff":
+		return cmdDiff(args[1:])
+	case "bless":
+		return cmdBless(args[1:])
 	default:
 		return printCLIError(
 			os.Stderr,
@@ -280,6 +288,13 @@ func cmdDoctor(args []string) int {
 		checks = append(checks, check{Name: "sim_port", Status: "ok", Detail: cfg.Sim.Listen + " available"})
 	} else {
 		checks = append(checks, check{Name: "sim_port", Status: "warn", Detail: cfg.Sim.Listen + " in use (sim may already be running)"})
+	}
+
+	// Local Chrome/Chromium discovery for Phase 2 CDP flows (zero downloads).
+	if chromeBin, err := cdp.DiscoverChrome(); err == nil {
+		checks = append(checks, check{Name: "chrome", Status: "ok", Detail: chromeBin})
+	} else {
+		checks = append(checks, check{Name: "chrome", Status: "warn", Detail: err.Error()})
 	}
 
 	if *asJSON {
@@ -583,6 +598,10 @@ func cmdRun(args []string) int {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "RIG MATRIX  total=%d passed=%d failed=%d duration=%dms\n", rep.Total, rep.Passed, rep.Failed, rep.DurationMS)
+	if rep.Visual != nil {
+		fmt.Fprintf(&b, "VISUAL      frames=%d matched=%d changed=%d new=%d invariants=%d filmstrip=%s\n",
+			rep.Visual.TotalFrames, rep.Visual.Matched, rep.Visual.Changed, rep.Visual.NewFrames, rep.Visual.InvariantErrs, rep.Visual.FilmstripPath)
+	}
 	if len(rep.Clusters) > 0 {
 		b.WriteString("\nFailure Clusters:\n")
 		for i, cl := range rep.Clusters {
@@ -590,7 +609,9 @@ func cmdRun(args []string) int {
 		}
 	}
 	var next []string
-	if len(rep.Clusters) > 0 {
+	if rep.Visual != nil && (rep.Visual.Changed > 0 || rep.Visual.NewFrames > 0 || rep.Visual.InvariantErrs > 0) {
+		next = append(next, "rig diff --open", "rig bless")
+	} else if len(rep.Clusters) > 0 {
 		next = append(next, rep.Clusters[0].Repro)
 	} else {
 		next = append(next, "rig validate", "rig guide flows")
@@ -599,5 +620,127 @@ func cmdRun(args []string) int {
 	if rep.Failed > 0 {
 		return 1
 	}
+	return 0
+}
+
+func cmdDiff(args []string) int {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	outDir := fs.String("dir", visual.DefaultOutDir, "visual output directory")
+	openHTML := fs.Bool("open", false, "open diff.html in default browser")
+	asJSON := fs.Bool("json", false, "output JSON report")
+	full := fs.Bool("full", false, "disable head+tail stdout bounding")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig diff [--dir .rig/out] [--open] [--json]")
+	}
+
+	rep, err := visual.LoadReport(*outDir)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig run` with a flow containing cdp.screenshot steps first", "rig guide cdp")
+	}
+
+	filmPath := rep.FilmstripPath
+	if filmPath == "" {
+		filmPath = filepath.Join(*outDir, "diff.html")
+	}
+
+	if *openHTML {
+		if _, err := os.Stat(filmPath); err != nil {
+			filmPath, err = visual.GenerateFilmstrip(rep)
+			if err != nil {
+				return printCLIError(os.Stderr, err.Error(), "rig run")
+			}
+		}
+		opener := "open"
+		if runtime.GOOS == "linux" {
+			opener = "xdg-open"
+		}
+		if err := exec.Command(opener, filmPath).Start(); err != nil {
+			return printCLIError(os.Stderr, fmt.Sprintf("failed to open %s: %v", filmPath, err), "open "+filmPath+" manually in your browser")
+		}
+	}
+
+	if *asJSON {
+		_ = printJSON(os.Stdout, rep, *full)
+		if rep.Changed > 0 || rep.InvariantErrs > 0 {
+			return 1
+		}
+		return 0
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "RIG DIFF  frames=%d matched=%d changed=%d new=%d invariants=%d\n",
+		rep.TotalFrames, rep.Matched, rep.Changed, rep.NewFrames, rep.InvariantErrs)
+	for _, f := range rep.Frames {
+		if f.Status == "match" && len(f.Invariants) == 0 {
+			continue
+		}
+		extra := ""
+		if f.Status == "changed" {
+			extra = fmt.Sprintf(" (%.2f%%, %d px)", f.ChangedPercent, f.ChangedPixels)
+		}
+		fmt.Fprintf(&b, "  %-8s  %s/%s%s\n", strings.ToUpper(f.Status), f.Flow, f.State, extra)
+		for _, inv := range f.Invariants {
+			fmt.Fprintf(&b, "            invariant %s: %s\n", inv.Rule, inv.Message)
+		}
+	}
+	fmt.Fprintf(&b, "Filmstrip: %s\n", filmPath)
+	next := []string{"rig bless"}
+	if !*openHTML {
+		next = append([]string{"rig diff --open"}, next...)
+	}
+	printText(os.Stdout, b.String(), *full, next...)
+	if rep.Changed > 0 || rep.InvariantErrs > 0 {
+		return 1
+	}
+	return 0
+}
+
+func cmdBless(args []string) int {
+	fs := flag.NewFlagSet("bless", flag.ContinueOnError)
+	outDir := fs.String("out", visual.DefaultOutDir, "visual output directory")
+	baselinesDir := fs.String("baselines", visual.DefaultBaselinesDir, "baselines destination directory")
+	asJSON := fs.Bool("json", false, "output JSON summary")
+	full := fs.Bool("full", false, "disable head+tail stdout bounding")
+
+	// Allow flags before or after optional filter arg.
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && a != "--json" && a != "-json" && a != "--full" && a != "-full" && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		} else {
+			posArgs = append(posArgs, a)
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig bless [filter] [--out .rig/out] [--baselines rig/baselines] [--json]")
+	}
+	filter := ""
+	if len(posArgs) > 0 {
+		filter = posArgs[0]
+	}
+
+	blessed, err := visual.Bless(*outDir, *baselinesDir, filter)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig run` first to generate actual screenshots", "rig diff")
+	}
+	if *asJSON {
+		_ = printJSON(os.Stdout, map[string]any{"blessed": len(blessed), "filter": filter, "files": blessed}, *full)
+		return 0
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "BLESSED  %d baseline(s)", len(blessed))
+	if filter != "" {
+		fmt.Fprintf(&b, " (filter=%q)", filter)
+	}
+	b.WriteByte('\n')
+	for _, p := range blessed {
+		fmt.Fprintf(&b, "  + %s\n", p)
+	}
+	printText(os.Stdout, b.String(), *full, "rig run", "rig diff")
 	return 0
 }

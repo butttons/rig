@@ -162,26 +162,52 @@ type Flow struct {
 
 // StepSpec defines one step in a flow.
 type StepSpec struct {
-	Name      string            `json:"name,omitempty"`
-	Kind      string            `json:"kind"`
-	Pack      string            `json:"pack,omitempty"`
-	Table     string            `json:"table,omitempty"`
-	Rows      []map[string]any  `json:"rows,omitempty"`
-	Fault     string            `json:"fault,omitempty"`
-	Clear     bool              `json:"clear,omitempty"`
-	Signer    string            `json:"signer,omitempty"`
-	Target    string            `json:"target,omitempty"`
-	Payload   any               `json:"payload,omitempty"`
-	Surface   string            `json:"surface,omitempty"`
-	Method    string            `json:"method,omitempty"`
-	Path      string            `json:"path,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Body      any               `json:"body,omitempty"`
-	Tool      string            `json:"tool,omitempty"`
-	Arguments map[string]any    `json:"arguments,omitempty"`
-	Left      *ParitySide       `json:"left,omitempty"`
-	Right     *ParitySide       `json:"right,omitempty"`
-	Expect    *ExpectSpec       `json:"expect,omitempty"`
+	Name          string            `json:"name,omitempty"`
+	Kind          string            `json:"kind"`
+	Pack          string            `json:"pack,omitempty"`
+	Table         string            `json:"table,omitempty"`
+	Rows          []map[string]any  `json:"rows,omitempty"`
+	Fault         string            `json:"fault,omitempty"`
+	Clear         bool              `json:"clear,omitempty"`
+	Signer        string            `json:"signer,omitempty"`
+	Target        string            `json:"target,omitempty"`
+	Payload       any               `json:"payload,omitempty"`
+	Surface       string            `json:"surface,omitempty"`
+	Method        string            `json:"method,omitempty"`
+	Path          string            `json:"path,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	Body          any               `json:"body,omitempty"`
+	Tool          string            `json:"tool,omitempty"`
+	Arguments     map[string]any    `json:"arguments,omitempty"`
+	Left          *ParitySide       `json:"left,omitempty"`
+	Right         *ParitySide       `json:"right,omitempty"`
+	URL           string            `json:"url,omitempty"`
+	Selector      string            `json:"selector,omitempty"`
+	Value         string            `json:"value,omitempty"`
+	Viewport      *ViewportSpec     `json:"viewport,omitempty"`
+	ColorScheme   string            `json:"color_scheme,omitempty"`
+	AllowExternal bool              `json:"allow_external,omitempty"`
+	State         string            `json:"state,omitempty"`
+	FullPage      bool              `json:"full_page,omitempty"`
+	Tolerance     *uint8            `json:"tolerance,omitempty"`
+	Masks         []MaskSpec        `json:"masks,omitempty"`
+	Expect        *ExpectSpec       `json:"expect,omitempty"`
+}
+
+// ViewportSpec specifies browser viewport dimensions for cdp.visit steps.
+type ViewportSpec struct {
+	Width             int     `json:"width"`
+	Height            int     `json:"height"`
+	DeviceScaleFactor float64 `json:"device_scale_factor,omitempty"`
+	Mobile            bool    `json:"mobile,omitempty"`
+}
+
+// MaskSpec specifies a masked pixel rectangle for cdp.screenshot diffing.
+type MaskSpec struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
 }
 
 // ParitySide defines one side of a parity check (HTTP or MCP).

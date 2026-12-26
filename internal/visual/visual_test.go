@@ -1,0 +1,176 @@
+package visual
+
+import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/butttons/rig/internal/driver"
+)
+
+func makeSolidPNG(t *testing.T, w, h int, c color.NRGBA) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeRectPNG(t *testing.T, w, h int, bg, fg color.NRGBA, rx, ry, rw, rh int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x >= rx && x < rx+rw && y >= ry && y < ry+rh {
+				img.SetNRGBA(x, y, fg)
+			} else {
+				img.SetNRGBA(x, y, bg)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestComparePNGIdentical(t *testing.T) {
+	a := makeSolidPNG(t, 20, 20, color.NRGBA{R: 40, G: 80, B: 120, A: 255})
+	res, err := ComparePNG(a, a, DiffOptions{})
+	if err != nil {
+		t.Fatalf("ComparePNG: %v", err)
+	}
+	if !res.Identical || res.ChangedPixels != 0 || res.ChangedPercent != 0 {
+		t.Fatalf("expected identical, got %+v", res)
+	}
+}
+
+func TestComparePNGDiffAndTolerance(t *testing.T) {
+	base := makeSolidPNG(t, 10, 10, color.NRGBA{R: 100, G: 100, B: 100, A: 255})
+	// Change a 2x5 block (10 pixels out of 100 = 10%).
+	act := makeRectPNG(t, 10, 10,
+		color.NRGBA{R: 100, G: 100, B: 100, A: 255},
+		color.NRGBA{R: 105, G: 100, B: 100, A: 255},
+		0, 0, 2, 5,
+	)
+
+	res, err := ComparePNG(base, act, DiffOptions{})
+	if err != nil {
+		t.Fatalf("ComparePNG: %v", err)
+	}
+	if res.Identical || res.ChangedPixels != 10 || res.ChangedPercent != 10.0 {
+		t.Fatalf("expected 10 changed px (10%%), got %+v", res)
+	}
+
+	diffImg, err := png.Decode(bytes.NewReader(res.DiffPNG))
+	if err != nil {
+		t.Fatalf("decode diff png: %v", err)
+	}
+	c := color.NRGBAModel.Convert(diffImg.At(0, 0)).(color.NRGBA)
+	if c.R != 255 || c.G != 0 || c.B != 180 {
+		t.Fatalf("expected magenta highlight at (0,0), got %+v", c)
+	}
+
+	// Tolerance of 5 should ignore the delta=5 block.
+	resTol, err := ComparePNG(base, act, DiffOptions{Tolerance: 5})
+	if err != nil {
+		t.Fatalf("ComparePNG tolerance: %v", err)
+	}
+	if !resTol.Identical {
+		t.Fatalf("expected identical with tolerance=5, got %+v", resTol)
+	}
+}
+
+func TestComparePNGMaskedRegion(t *testing.T) {
+	base := makeSolidPNG(t, 20, 20, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	act := makeRectPNG(t, 20, 20,
+		color.NRGBA{R: 255, G: 255, B: 255, A: 255},
+		color.NRGBA{R: 0, G: 0, B: 0, A: 255},
+		4, 4, 6, 6,
+	)
+
+	res, err := ComparePNG(base, act, DiffOptions{
+		Masks: []MaskRegion{{X: 4, Y: 4, Width: 6, Height: 6}},
+	})
+	if err != nil {
+		t.Fatalf("ComparePNG masked: %v", err)
+	}
+	if !res.Identical || res.ChangedPixels != 0 {
+		t.Fatalf("expected masked diff to be identical, got %+v", res)
+	}
+}
+
+func TestStoreFilmstripAndBless(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "baselines")
+	outDir := filepath.Join(tmp, "out")
+	store := NewStore(baseDir, outDir)
+
+	white := makeSolidPNG(t, 12, 12, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	black := makeSolidPNG(t, 12, 12, color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+
+	// Seed baseline for match and changed frames.
+	if err := os.MkdirAll(filepath.Join(baseDir, "checkout"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(baseDir, "checkout", "unchanged.png"), white, 0o644)
+	_ = os.WriteFile(filepath.Join(baseDir, "checkout", "changed.png"), white, 0o644)
+
+	frMatch, err := store.Record("checkout", "unchanged", "pro", white, nil, DiffOptions{})
+	if err != nil || frMatch.Status != "match" {
+		t.Fatalf("expected match, got %+v err=%v", frMatch, err)
+	}
+	frChanged, err := store.Record("checkout", "changed", "pro", black, []driver.InvariantFailure{
+		{Rule: "no-horizontal-overflow", Message: "scrollWidth > clientWidth"},
+	}, DiffOptions{})
+	if err != nil || frChanged.Status != "changed" {
+		t.Fatalf("expected changed, got %+v err=%v", frChanged, err)
+	}
+	frNew, err := store.Record("checkout", "brand-new", "free", white, nil, DiffOptions{})
+	if err != nil || frNew.Status != "new" {
+		t.Fatalf("expected new, got %+v err=%v", frNew, err)
+	}
+
+	rep := store.BuildReport()
+	if err := store.SaveReport(rep); err != nil {
+		t.Fatalf("SaveReport: %v", err)
+	}
+
+	htmlBytes, err := os.ReadFile(filepath.Join(outDir, "diff.html"))
+	if err != nil {
+		t.Fatalf("read diff.html: %v", err)
+	}
+	htmlStr := string(htmlBytes)
+	if strings.Contains(htmlStr, "checkout / unchanged") {
+		t.Fatalf("filmstrip should omit matching frames without invariants")
+	}
+	if !strings.Contains(htmlStr, "checkout / changed") || !strings.Contains(htmlStr, "no-horizontal-overflow") {
+		t.Fatalf("filmstrip missing changed frame or invariant failure")
+	}
+	if !strings.Contains(htmlStr, "data:image/png;base64,") {
+		t.Fatalf("filmstrip should inline base64 PNG data URIs")
+	}
+
+	loaded, err := LoadReport(outDir)
+	if err != nil || loaded.TotalFrames != 3 || loaded.Changed != 1 || loaded.NewFrames != 1 {
+		t.Fatalf("LoadReport mismatch: %+v err=%v", loaded, err)
+	}
+
+	blessed, err := Bless(outDir, baseDir, "checkout/changed")
+	if err != nil || len(blessed) != 1 {
+		t.Fatalf("Bless mismatch: %v err=%v", blessed, err)
+	}
+}

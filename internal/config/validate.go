@@ -34,6 +34,8 @@ var (
 	validStep   = map[string]bool{
 		"sim.seed": true, "sim.fault": true, "sim.webhook": true, "sim.assert_ledger": true,
 		"http": true, "mcp": true, "parity": true,
+		"cdp.visit": true, "cdp.click": true, "cdp.fill": true,
+		"cdp.expect_visible": true, "cdp.check_invariants": true, "cdp.screenshot": true,
 	}
 )
 
@@ -282,7 +284,7 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 				File:    file,
 				Pointer: ptr + "/kind",
 				Message: fmt.Sprintf("unknown step kind %q", st.Kind),
-				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity",
+				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.visit, cdp.click, cdp.fill, cdp.expect_visible, cdp.check_invariants, cdp.screenshot",
 			})
 			continue
 		}
@@ -329,6 +331,25 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 		case "parity":
 			if st.Left == nil || st.Right == nil {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr, Message: "parity step requires both left and right sides", Hint: "provide left and right objects comparing two surfaces (e.g. api and mcp)"})
+			}
+		case "cdp.visit":
+			if st.URL == "" && (st.Surface == "" || st.Path == "") {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr, Message: "cdp.visit requires either url or surface+path", Hint: `set "url": "http://127.0.0.1:3000/" or "surface": "web", "path": "/"`})
+			}
+			if st.ColorScheme != "" && st.ColorScheme != "light" && st.ColorScheme != "dark" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/color_scheme", Message: fmt.Sprintf("invalid color_scheme %q", st.ColorScheme), Hint: `use "light" or "dark"`})
+			}
+		case "cdp.click", "cdp.expect_visible":
+			if st.Selector == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: st.Kind + " requires selector", Hint: `set "selector": "#submit-btn"`})
+			}
+		case "cdp.fill":
+			if st.Selector == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: "cdp.fill requires selector", Hint: `set "selector": "input[name=email]"`})
+			}
+		case "cdp.screenshot":
+			if st.State == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/state", Message: "cdp.screenshot requires state", Hint: `set "state": "dashboard-light"`})
 			}
 		}
 	}

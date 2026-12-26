@@ -21,9 +21,11 @@ Quick Start:
   rig sim --listen 127.0.0.1:18080                  # start stateful HTTP/SSE/webhook simulator
   rig up                                            # start simulator + optional pg-proxy
   rig run --flow <id> --actor <actor>               # run parallel actor x flow matrix
+  rig diff [--open]                                 # inspect visual diffs & filmstrip HTML
+  rig bless [filter]                                # promote .rig/out/actual -> rig/baselines
 
 Topics:
-  rig guide overview | packs | flows | pg-proxy | sim
+  rig guide overview | packs | flows | cdp | pg-proxy | sim
   rig schema config  | pack  | flow`,
 
 	"packs": `# rig packs — Pure-JSONC Declarative API Simulators
@@ -60,11 +62,18 @@ Step Kinds:
   - http               Call an HTTP surface with status/header/JSON/contains assertions
   - mcp                Call a JSON-RPC 2.0 MCP tools/call surface with allow/deny assertions
   - parity             Assert two surfaces (e.g. api & mcp) return matching allow/deny outcomes
+  - cdp.visit          Navigate in isolated incognito BrowserContext + check universal invariants
+  - cdp.click          Click element matching CSS selector
+  - cdp.fill           Fill input/textarea value and fire input/change events
+  - cdp.expect_visible Assert CSS selector is rendered and visible
+  - cdp.check_invariants Run layout & runtime invariants on current page
+  - cdp.screenshot     Capture PNG, diff against rig/baselines/<flow>/<state>.png
 
 Actor Templates:
   {{actor.name}}, {{actor.plan}}, {{actor.role}}, {{actor.tenant}}, {{actor.token}}, {{actor.vars.<key>}}
 
 Next:
+  rig guide cdp
   rig schema flow
   rig validate
   rig run --json`,
@@ -116,6 +125,35 @@ Universal Control Plane:
 In-Process Probe (<1s, no server needed):
   rig sim probe meta-graph GET /v25.0/me/accounts
   rig sim probe stripe POST /v1/customers --body '{"email":"a@b.local"}'`,
+
+	"cdp": `# rig cdp — Headless Chromium CDP & Visual Diff Filmstrip
+
+Engine:
+  - Raw Go CDP over RFC 6455 WebSocket (zero Node/Playwright runtime overhead)
+  - Auto-discovers Chrome/Chromium (override with RIG_CHROME_BIN=/path/to/chrome)
+  - Single browser process with parallel isolated incognito BrowserContext per actor/flow
+  - Emulates viewport (e.g. 1280x800, 390x844) and prefers-color-scheme (light | dark)
+
+Universal Invariants (checked automatically on cdp.visit & cdp.check_invariants):
+  - no-console-error      zero Runtime.exceptionThrown / console.error
+  - no-5xx                zero HTTP >= 500 responses
+  - no-external-request   flags any non-loopback request (Law #1)
+  - no-horizontal-overflow document.documentElement.scrollWidth <= clientWidth
+  - popovers-in-viewport  visible dialogs/menus/listboxes/radix poppers stay inside viewport
+
+Visual Diffing:
+  - Baselines: rig/baselines/<flow>/<state>.png
+  - Outputs:   .rig/out/actual/*.png, .rig/out/diff/*.png, .rig/out/report.json
+  - Filmstrip: .rig/out/diff.html (self-contained HTML showing ONLY changed/failing frames)
+
+Commands:
+  rig diff [--open]        # summarize diffs (or open .rig/out/diff.html)
+  rig bless [filter]       # copy .rig/out/actual/*.png -> rig/baselines/
+
+Next:
+  rig doctor
+  rig diff --open
+  rig bless`,
 }
 
 // Get returns the embedded guide text for a topic (defaults to "overview").
