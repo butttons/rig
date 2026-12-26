@@ -272,6 +272,16 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		Passed: true,
 	}
 
+	actorCopy := item.actor
+	if simSurf, ok := cfg.Surfaces["sim"]; ok && simSurf.BaseURL != "" {
+		vars := make(map[string]string, len(item.actor.Vars)+1)
+		for k, v := range item.actor.Vars {
+			vars[k] = v
+		}
+		vars["__rig_sim_url"] = strings.TrimRight(simSurf.BaseURL, "/")
+		actorCopy.Vars = vars
+	}
+
 	var ui driver.UIDriver
 	defer func() {
 		if ui != nil {
@@ -322,7 +332,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 				ui = pg
 			}
 		}
-		if err := execStep(ctx, cfg, client, localSim, simBaseURL, ui, visStore, item.flow.ID, item.actorName, item.actor, step); err != nil {
+		if err := execStep(ctx, cfg, client, localSim, simBaseURL, ui, visStore, item.flow.ID, item.actorName, actorCopy, step); err != nil {
 			res.Passed = false
 			res.FailedAt = stepLabel
 			res.RootCause = err.Error()
@@ -750,7 +760,7 @@ func lookupDot(m map[string]any, dotted string) (any, bool) {
 	return cur, true
 }
 
-var reActorTmpl = regexp.MustCompile(`\{\{\s*actor\.([a-zA-Z0-9_.-]+)\s*\}\}`)
+var reActorTmpl = regexp.MustCompile(`\{\{\s*(?:actor\.([a-zA-Z0-9_.-]+)|(sim\.url))\s*\}\}`)
 
 func renderActorString(s, actorName string, actor config.ActorConfig) string {
 	if !strings.Contains(s, "{{") {
@@ -758,8 +768,11 @@ func renderActorString(s, actorName string, actor config.ActorConfig) string {
 	}
 	return reActorTmpl.ReplaceAllStringFunc(s, func(m string) string {
 		sub := reActorTmpl.FindStringSubmatch(m)
-		if len(sub) < 2 {
+		if len(sub) < 3 {
 			return m
+		}
+		if sub[2] == "sim.url" {
+			return actor.Vars["__rig_sim_url"]
 		}
 		key := sub[1]
 		switch key {
