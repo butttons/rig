@@ -338,6 +338,18 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			stats, stitchErr = video.StitchGIF(recordedSegments, suitePath)
 		}
 		if stitchErr == nil && visStore != nil {
+			for _, tm := range stats.Timings {
+				tCopy := tm
+				visStore.UpdateVideo(tCopy.Flow, tCopy.Actor, func(v *visual.VideoResult) {
+					v.StartMS = tCopy.StartMS
+					if v.Width == 0 {
+						v.Width = tCopy.Width
+					}
+					if v.Height == 0 {
+						v.Height = tCopy.Height
+					}
+				})
+			}
 			var size int64
 			if info, statErr := os.Stat(suitePath); statErr == nil {
 				size = info.Size()
@@ -349,6 +361,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				Frames:     stats.Frames,
 				DurationMS: stats.DurationMS,
 				Bytes:      size,
+				Passed:     true,
 			})
 		}
 	}
@@ -461,12 +474,15 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 			cancel()
 			if ranBrowserStep && len(frames) > 0 && encodeWG != nil {
 				dedup := video.Deduplicate(frames)
+				durMS := video.DurationMS(frames)
+				passed := res.Passed
 				if onSegment != nil && len(dedup) > 0 {
 					onSegment(video.Segment{
-						Flow:   item.flow.ID,
-						Actor:  item.actorName,
-						Passed: res.Passed,
-						Frames: dedup,
+						Flow:       item.flow.ID,
+						Actor:      item.actorName,
+						Passed:     passed,
+						DurationMS: durMS,
+						Frames:     dedup,
 					})
 				}
 				outDir := visual.DefaultOutDir
@@ -504,8 +520,9 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 							Format:     fmtName,
 							Path:       outPath,
 							Frames:     len(dedup),
-							DurationMS: video.DurationMS(frames),
+							DurationMS: durMS,
 							Bytes:      size,
+							Passed:     passed,
 						})
 					}
 				}()

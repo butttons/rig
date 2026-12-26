@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"image"
-	"image/color"
-	"image/color/palette"
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
@@ -27,37 +25,45 @@ const (
 	SuiteGIFWidth  = 640
 	SuiteGIFHeight = 400
 
+	suiteMP4FPS  = 8
+	slateFrames  = 4  // 4 frames @ 8fps = 500ms
 	slateDelayCS = 50 // 500ms title slate hold in GIF
-)
-
-var (
-	slateBG      = color.RGBA{R: 0x0b, G: 0x10, B: 0x20, A: 0xff} // #0b1020
-	slateBorder  = color.RGBA{R: 0x1e, G: 0x29, B: 0x3b, A: 0xff} // #1e293b
-	slateTitle   = color.RGBA{R: 0xf1, G: 0xf5, B: 0xf9, A: 0xff} // #f1f5f9
-	slateMuted   = color.RGBA{R: 0x94, G: 0xa3, B: 0xb8, A: 0xff} // #94a3b8
-	slatePassBG  = color.RGBA{R: 0x15, G: 0x80, B: 0x3d, A: 0xff} // #15803d
-	slateFailBG  = color.RGBA{R: 0xdc, G: 0x26, B: 0x26, A: 0xff} // #dc2626
-	slateBadgeFG = color.RGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
 )
 
 // Segment holds a single recorded flow/actor clip for stitched suite reels.
 type Segment struct {
-	Flow   string
-	Actor  string
-	Passed bool
-	Frames []Frame
+	Flow       string
+	Actor      string
+	Passed     bool
+	Width      int
+	Height     int
+	DurationMS int64
+	Frames     []Frame
 }
 
-// StitchStats reports frame and duration totals written to a stitched suite reel.
-type StitchStats struct {
-	Frames     int
+// SegmentTiming records the exact seekable start timestamp and dimensions of a
+// segment inside a stitched suite reel.
+type SegmentTiming struct {
+	Flow       string
+	Actor      string
+	Passed     bool
+	Width      int
+	Height     int
+	StartMS    int64
 	DurationMS int64
 }
 
+// StitchStats reports frame/duration totals and exact per-segment chapter timings.
+type StitchStats struct {
+	Frames     int
+	DurationMS int64
+	Timings    []SegmentTiming
+}
+
 // StitchMP4 concatenates recorded flow segments in deterministic sorted order
-// (flow, then actor) onto a uniform 1280x800 dark-slate canvas with centered
-// aspect-preserving letterboxing and a ~500ms pure-Go title slate before each flow.
-// Frames are piped directly to ffmpeg stdin with zero temporary files.
+// (flow, then actor) onto a uniform 1280x800 canvas with Artboard 1 title slates,
+// Artboard 2 mobile stage framing (rendered once per flow), and exact 8fps chapter
+// start timestamps. Desktop 1280x800 frames use the zero-reencode fast path.
 func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 	sorted := prepareSegments(segments)
 	if len(sorted) == 0 {
@@ -71,15 +77,14 @@ func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 		return StitchStats{}, err
 	}
 
-	fps := 8
-	slateCount := 4 // 4 frames @ 8fps = 500ms
+	statuses := segmentStatuses(sorted)
 
 	args := []string{
 		"-hide_banner",
 		"-loglevel", "error",
 		"-f", "image2pipe",
 		"-vcodec", "mjpeg",
-		"-framerate", strconv.Itoa(fps),
+		"-framerate", strconv.Itoa(suiteMP4FPS),
 		"-i", "-",
 		"-c:v", "libx264",
 		"-preset", "ultrafast",
@@ -101,6 +106,7 @@ func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 	}
 
 	var stats StitchStats
+	stats.Timings = make([]SegmentTiming, 0, len(sorted))
 	var writeErr error
 	var encBuf bytes.Buffer
 
@@ -113,16 +119,28 @@ func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 		return true
 	}
 
-	for _, seg := range sorted {
-		// Title slate (~500ms)
-		slate := renderTitleSlate(SuiteMP4Width, SuiteMP4Height, seg.Flow, seg.Actor, seg.Passed)
+	for segIdx, seg := range sorted {
+		// Exact seekable chapter start time based on fixed 8fps output frame count.
+		startMS := int64(math.Round(float64(stats.Frames) / float64(suiteMP4FPS) * 1000.0))
+		stats.Timings = append(stats.Timings, SegmentTiming{
+			Flow:       seg.Flow,
+			Actor:      seg.Actor,
+			Passed:     seg.Passed,
+			Width:      seg.Width,
+			Height:     seg.Height,
+			StartMS:    startMS,
+			DurationMS: seg.DurationMS,
+		})
+
+		// Title slate (4 frames @ 8fps = 500ms).
+		slate := renderTitleSlate(seg, segIdx, len(sorted), statuses)
 		encBuf.Reset()
-		if err := jpeg.Encode(&encBuf, slate, &jpeg.Options{Quality: 85}); err != nil {
+		if err := jpeg.Encode(&encBuf, slate, &jpeg.Options{Quality: 90}); err != nil {
 			writeErr = fmt.Errorf("encode slate: %w", err)
 			break
 		}
 		slateBytes := encBuf.Bytes()
-		for i := 0; i < slateCount; i++ {
+		for i := 0; i < slateFrames; i++ {
 			if !writeFrame(slateBytes) {
 				break
 			}
@@ -130,12 +148,12 @@ func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 		if writeErr != nil {
 			break
 		}
-		stats.DurationMS += 500
 
+		var stage *mobileStage
 		for idx, f := range seg.Frames {
 			cfg, cfgErr := jpeg.DecodeConfig(bytes.NewReader(f.Data))
 			if cfgErr == nil && cfg.Width == SuiteMP4Width && cfg.Height == SuiteMP4Height {
-				// Fast path: frame already matches canvas dimensions.
+				// Fast path: full-bleed 1280x800 desktop frame with zero re-encoding.
 				if !writeFrame(f.Data) {
 					break
 				}
@@ -146,9 +164,16 @@ func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 				writeErr = fmt.Errorf("decode %s/%s frame %d: %w", seg.Flow, seg.Actor, idx, err)
 				break
 			}
-			fitted := fitToCanvas(src, SuiteMP4Width, SuiteMP4Height)
+			b := src.Bounds()
+			if stage == nil || b.Dx() != stage.srcW || b.Dy() != stage.srcH {
+				frameSeg := seg
+				frameSeg.Width = b.Dx()
+				frameSeg.Height = b.Dy()
+				stage = newMobileStage(frameSeg, segIdx, len(sorted), statuses)
+			}
+			composed := stage.compose(src)
 			encBuf.Reset()
-			if err := jpeg.Encode(&encBuf, fitted, &jpeg.Options{Quality: 80}); err != nil {
+			if err := jpeg.Encode(&encBuf, composed, &jpeg.Options{Quality: 85}); err != nil {
 				writeErr = fmt.Errorf("re-encode %s/%s frame %d: %w", seg.Flow, seg.Actor, idx, err)
 				break
 			}
@@ -159,9 +184,9 @@ func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 		if writeErr != nil {
 			break
 		}
-		stats.DurationMS += DurationMS(seg.Frames)
 	}
 	_ = stdin.Close()
+	stats.DurationMS = int64(math.Round(float64(stats.Frames) / float64(suiteMP4FPS) * 1000.0))
 
 	if err := cmd.Wait(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
@@ -177,8 +202,8 @@ func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 }
 
 // StitchGIF concatenates recorded flow segments in deterministic sorted order
-// (flow, then actor) into a pure-Go animated GIF on a uniform 640x400 dark-slate
-// canvas with centered aspect-preserving letterboxing and a 500ms title slate.
+// (flow, then actor) by rendering at 1280x800, averaging each 2x2 block down to
+// 640x400, and quantizing against the token-seeded 256-color palette.
 func StitchGIF(segments []Segment, outPath string) (StitchStats, error) {
 	sorted := prepareSegments(segments)
 	if len(sorted) == 0 {
@@ -188,29 +213,61 @@ func StitchGIF(segments []Segment, outPath string) (StitchStats, error) {
 		return StitchStats{}, err
 	}
 
+	statuses := segmentStatuses(sorted)
 	anim := &gif.GIF{}
-	var stats StitchStats
+	stats := StitchStats{
+		Timings: make([]SegmentTiming, 0, len(sorted)),
+	}
 
-	appendPaletted := func(img image.Image, delayCS int) {
-		pal := image.NewPaletted(image.Rect(0, 0, SuiteGIFWidth, SuiteGIFHeight), palette.Plan9)
-		draw.Draw(pal, pal.Bounds(), img, img.Bounds().Min, draw.Src)
+	appendFrame1280 := func(img *image.RGBA, delayCS int) {
+		small := downscale2x2(img)
+		pal := image.NewPaletted(image.Rect(0, 0, SuiteGIFWidth, SuiteGIFHeight), suitePalette)
+		draw.Draw(pal, pal.Bounds(), small, small.Bounds().Min, draw.Src)
 		anim.Image = append(anim.Image, pal)
 		anim.Delay = append(anim.Delay, delayCS)
 		stats.Frames++
 		stats.DurationMS += int64(delayCS) * 10
 	}
 
-	for _, seg := range sorted {
-		slate := renderTitleSlate(SuiteGIFWidth, SuiteGIFHeight, seg.Flow, seg.Actor, seg.Passed)
-		appendPaletted(slate, slateDelayCS)
+	for segIdx, seg := range sorted {
+		stats.Timings = append(stats.Timings, SegmentTiming{
+			Flow:       seg.Flow,
+			Actor:      seg.Actor,
+			Passed:     seg.Passed,
+			Width:      seg.Width,
+			Height:     seg.Height,
+			StartMS:    stats.DurationMS,
+			DurationMS: seg.DurationMS,
+		})
 
+		slate := renderTitleSlate(seg, segIdx, len(sorted), statuses)
+		appendFrame1280(slate, slateDelayCS)
+
+		var stage *mobileStage
 		for i, f := range seg.Frames {
 			src, err := jpeg.Decode(bytes.NewReader(f.Data))
 			if err != nil {
 				return StitchStats{}, fmt.Errorf("stitch gif: decode %s/%s frame %d: %w", seg.Flow, seg.Actor, i, err)
 			}
-			fitted := fitToCanvas(src, SuiteGIFWidth, SuiteGIFHeight)
-			appendPaletted(fitted, frameDelayCS(seg.Frames, i))
+			b := src.Bounds()
+			var full *image.RGBA
+			if b.Dx() == SuiteMP4Width && b.Dy() == SuiteMP4Height {
+				if r, ok := src.(*image.RGBA); ok {
+					full = r
+				} else {
+					full = image.NewRGBA(image.Rect(0, 0, SuiteMP4Width, SuiteMP4Height))
+					draw.Draw(full, full.Bounds(), src, b.Min, draw.Src)
+				}
+			} else {
+				if stage == nil || b.Dx() != stage.srcW || b.Dy() != stage.srcH {
+					frameSeg := seg
+					frameSeg.Width = b.Dx()
+					frameSeg.Height = b.Dy()
+					stage = newMobileStage(frameSeg, segIdx, len(sorted), statuses)
+				}
+				full = stage.compose(src)
+			}
+			appendFrame1280(full, frameDelayCS(seg.Frames, i))
 		}
 	}
 
@@ -224,6 +281,14 @@ func StitchGIF(segments []Segment, outPath string) (StitchStats, error) {
 	return stats, nil
 }
 
+func segmentStatuses(sorted []Segment) []bool {
+	statuses := make([]bool, len(sorted))
+	for i, s := range sorted {
+		statuses[i] = s.Passed
+	}
+	return statuses
+}
+
 func prepareSegments(segments []Segment) []Segment {
 	var out []Segment
 	for _, seg := range segments {
@@ -231,11 +296,24 @@ func prepareSegments(segments []Segment) []Segment {
 		if len(dedup) == 0 {
 			continue
 		}
+		w, h := seg.Width, seg.Height
+		if (w <= 0 || h <= 0) && len(dedup) > 0 {
+			if cfg, err := jpeg.DecodeConfig(bytes.NewReader(dedup[0].Data)); err == nil {
+				w, h = cfg.Width, cfg.Height
+			}
+		}
+		durMS := seg.DurationMS
+		if durMS <= 0 {
+			durMS = DurationMS(dedup)
+		}
 		out = append(out, Segment{
-			Flow:   seg.Flow,
-			Actor:  seg.Actor,
-			Passed: seg.Passed,
-			Frames: dedup,
+			Flow:       seg.Flow,
+			Actor:      seg.Actor,
+			Passed:     seg.Passed,
+			Width:      w,
+			Height:     h,
+			DurationMS: durMS,
+			Frames:     dedup,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -245,124 +323,4 @@ func prepareSegments(segments []Segment) []Segment {
 		return out[i].Actor < out[j].Actor
 	})
 	return out
-}
-
-// fitToCanvas scales src to fit inside canvasW x canvasH while preserving aspect
-// ratio, centered on a solid dark slate (#0b1020) background.
-func fitToCanvas(src image.Image, canvasW, canvasH int) *image.RGBA {
-	dst := image.NewRGBA(image.Rect(0, 0, canvasW, canvasH))
-	draw.Draw(dst, dst.Bounds(), &image.Uniform{C: slateBG}, image.Point{}, draw.Src)
-
-	b := src.Bounds()
-	sw, sh := b.Dx(), b.Dy()
-	if sw <= 0 || sh <= 0 {
-		return dst
-	}
-	if sw == canvasW && sh == canvasH {
-		draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
-		return dst
-	}
-
-	scaleW := float64(canvasW) / float64(sw)
-	scaleH := float64(canvasH) / float64(sh)
-	scale := scaleW
-	if scaleH < scale {
-		scale = scaleH
-	}
-	dw := int(math.Round(float64(sw) * scale))
-	dh := int(math.Round(float64(sh) * scale))
-	if dw < 1 {
-		dw = 1
-	}
-	if dh < 1 {
-		dh = 1
-	}
-	ox := (canvasW - dw) / 2
-	oy := (canvasH - dh) / 2
-
-	for y := 0; y < dh; y++ {
-		sy := b.Min.Y + (y*sh)/dh
-		for x := 0; x < dw; x++ {
-			sx := b.Min.X + (x*sw)/dw
-			dst.Set(ox+x, oy+y, src.At(sx, sy))
-		}
-	}
-	return dst
-}
-
-// renderTitleSlate draws a crisp dark-slate title card with flow name, actor,
-// and PASS/FAIL status badge using the built-in 5x7 pixel font.
-func renderTitleSlate(w, h int, flow, actor string, passed bool) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(img, img.Bounds(), &image.Uniform{C: slateBG}, image.Point{}, draw.Src)
-
-	// Scale typography proportionally to canvas width (4x at 1280px, 2x at 640px).
-	titleScale := w / 320
-	if titleScale < 1 {
-		titleScale = 1
-	}
-	subScale := titleScale - 1
-	if subScale < 1 {
-		subScale = 1
-	}
-
-	// Draw subtle outer border frame.
-	margin := w / 20
-	drawRectOutline(img, image.Rect(margin, margin, w-margin, h-margin), slateBorder, max(1, w/640))
-
-	// Status badge pill (PASS / FAIL).
-	badgeText := "PASS"
-	badgeBG := slatePassBG
-	if !passed {
-		badgeText = "FAIL"
-		badgeBG = slateFailBG
-	}
-	badgePadX := subScale * 10
-	badgePadY := subScale * 5
-	bw := textWidth(badgeText, subScale) + badgePadX*2
-	bh := 7*subScale + badgePadY*2
-
-	// Flow title.
-	maxTextW := w - margin*4
-	flowText := truncateForWidth(flow, maxTextW, titleScale)
-	tw := textWidth(flowText, titleScale)
-	th := 7 * titleScale
-
-	// Optional actor line.
-	actorText := ""
-	aw, ah := 0, 0
-	if strings.TrimSpace(actor) != "" {
-		actorText = truncateForWidth("ACTOR: "+actor, maxTextW, subScale)
-		aw = textWidth(actorText, subScale)
-		ah = 7 * subScale
-	}
-
-	gap := h / 24
-	totalH := bh + gap + th
-	if actorText != "" {
-		totalH += gap + ah
-	}
-	curY := (h - totalH) / 2
-
-	bx := (w - bw) / 2
-	draw.Draw(img, image.Rect(bx, curY, bx+bw, curY+bh), &image.Uniform{C: badgeBG}, image.Point{}, draw.Src)
-	drawText(img, bx+badgePadX, curY+badgePadY, badgeText, slateBadgeFG, subScale)
-	curY += bh + gap
-
-	drawText(img, (w-tw)/2, curY, flowText, slateTitle, titleScale)
-	curY += th + gap
-
-	if actorText != "" {
-		drawText(img, (w-aw)/2, curY, actorText, slateMuted, subScale)
-	}
-
-	return img
-}
-
-func drawRectOutline(dst *image.RGBA, r image.Rectangle, col color.RGBA, thickness int) {
-	u := &image.Uniform{C: col}
-	draw.Draw(dst, image.Rect(r.Min.X, r.Min.Y, r.Max.X, r.Min.Y+thickness), u, image.Point{}, draw.Src)
-	draw.Draw(dst, image.Rect(r.Min.X, r.Max.Y-thickness, r.Max.X, r.Max.Y), u, image.Point{}, draw.Src)
-	draw.Draw(dst, image.Rect(r.Min.X, r.Min.Y, r.Min.X+thickness, r.Max.Y), u, image.Point{}, draw.Src)
-	draw.Draw(dst, image.Rect(r.Max.X-thickness, r.Min.Y, r.Max.X, r.Max.Y), u, image.Point{}, draw.Src)
 }

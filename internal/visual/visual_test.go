@@ -191,6 +191,10 @@ func TestFilmstripVideos(t *testing.T) {
 		Frames:     12,
 		DurationMS: 850,
 		Bytes:      24576,
+		Passed:     true,
+		Width:      1280,
+		Height:     800,
+		StartMS:    0,
 	})
 	store.RecordVideo(VideoResult{
 		Flow:       "signup",
@@ -200,6 +204,10 @@ func TestFilmstripVideos(t *testing.T) {
 		Frames:     8,
 		DurationMS: 620,
 		Bytes:      18432,
+		Passed:     false,
+		Width:      390,
+		Height:     844,
+		StartMS:    1350,
 	})
 	suitePath := filepath.Join(outDir, "videos", "suite.mp4")
 	store.SetSuiteVideo(VideoResult{
@@ -209,6 +217,7 @@ func TestFilmstripVideos(t *testing.T) {
 		Frames:     28,
 		DurationMS: 2470,
 		Bytes:      65536,
+		Passed:     true,
 	})
 
 	rep := store.BuildReport()
@@ -221,15 +230,22 @@ func TestFilmstripVideos(t *testing.T) {
 		t.Fatalf("read diff.html: %v", err)
 	}
 	htmlStr := string(htmlBytes)
-	suiteIdx := strings.Index(htmlStr, "Full Suite Reel")
-	flowsIdx := strings.Index(htmlStr, "Recorded Flows")
-	if suiteIdx == -1 || flowsIdx == -1 || suiteIdx > flowsIdx {
-		t.Fatalf("expected Full Suite Reel above Recorded Flows in diff.html")
+	suiteIdx := strings.Index(htmlStr, "<h1>Full suite reel</h1>")
+	flaggedIdx := strings.Index(htmlStr, "<h2>Flagged frames</h2>")
+	flowsIdx := strings.Index(htmlStr, "<h2>Recorded flows</h2>")
+	if suiteIdx == -1 || flaggedIdx == -1 || flowsIdx == -1 || !(suiteIdx < flaggedIdx && flaggedIdx < flowsIdx) {
+		t.Fatalf("expected Full suite reel -> Flagged frames -> Recorded flows order in diff.html")
 	}
-	if !strings.Contains(htmlStr, `<video controls autoplay loop muted playsinline src="videos/suite.mp4"></video>`) {
-		t.Fatalf("expected embedded <video> tag for suite.mp4, got:\n%s", htmlStr)
+	if !strings.Contains(htmlStr, `<video id="suite" controls muted playsinline preload="metadata" src="videos/suite.mp4"></video>`) {
+		t.Fatalf("expected embedded <video id=\"suite\"> tag for suite.mp4, got:\n%s", htmlStr)
 	}
-	if !strings.Contains(htmlStr, `<video controls autoplay loop muted playsinline src="videos/login--admin.mp4"></video>`) {
+	if !strings.Contains(htmlStr, `data-start="0.000"`) || !strings.Contains(htmlStr, `data-start="1.350"`) {
+		t.Fatalf("expected seekable chapter data-start attributes in diff.html")
+	}
+	if !strings.Contains(htmlStr, `id="clip-1"`) || !strings.Contains(htmlStr, `id="clip-2"`) {
+		t.Fatalf("expected #clip-1 and #clip-2 anchors on recorded flow cards")
+	}
+	if !strings.Contains(htmlStr, `<video controls muted playsinline preload="metadata" src="videos/login--admin.mp4"></video>`) {
 		t.Fatalf("expected embedded <video> tag for mp4, got:\n%s", htmlStr)
 	}
 	if !strings.Contains(htmlStr, `<img src="videos/signup--guest.gif" alt="signup (guest)">`) {

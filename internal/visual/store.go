@@ -45,6 +45,10 @@ type VideoResult struct {
 	Frames     int    `json:"frames"`
 	DurationMS int64  `json:"duration_ms"`
 	Bytes      int64  `json:"bytes"`
+	Passed     bool   `json:"passed"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
+	StartMS    int64  `json:"start_ms,omitempty"`
 }
 
 // RunReport summarizes all visual frames and recordings in a run.
@@ -158,6 +162,18 @@ func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants [
 func (s *Store) RecordVideo(v VideoResult) {
 	s.mu.Lock()
 	s.videos = append(s.videos, v)
+	s.mu.Unlock()
+}
+
+// UpdateVideo updates the matching recorded video entry (by flow and actor) in place.
+func (s *Store) UpdateVideo(flow, actor string, fn func(*VideoResult)) {
+	s.mu.Lock()
+	for i := range s.videos {
+		if s.videos[i].Flow == flow && s.videos[i].Actor == actor {
+			fn(&s.videos[i])
+			break
+		}
+	}
 	s.mu.Unlock()
 }
 

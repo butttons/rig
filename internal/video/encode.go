@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"image"
-	"image/color/palette"
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
@@ -186,9 +185,9 @@ func EncodeGIF(frames []Frame, outPath string) error {
 		if err != nil {
 			return fmt.Errorf("encode gif: decode frame %d: %w", i, err)
 		}
-		scaled := downscaleNearest(src, maxGIFWidth)
+		scaled := downscaleToMaxWidth(src, maxGIFWidth)
 		bounds := scaled.Bounds()
-		pal := image.NewPaletted(image.Rect(0, 0, bounds.Dx(), bounds.Dy()), palette.Plan9)
+		pal := image.NewPaletted(image.Rect(0, 0, bounds.Dx(), bounds.Dy()), suitePalette)
 		draw.Draw(pal, pal.Bounds(), scaled, bounds.Min, draw.Src)
 
 		delayCS := frameDelayCS(dedup, i)
@@ -246,7 +245,7 @@ func frameDelayCS(frames []Frame, idx int) int {
 	return cs
 }
 
-func downscaleNearest(src image.Image, maxW int) image.Image {
+func downscaleToMaxWidth(src image.Image, maxW int) image.Image {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= maxW || w <= 0 || h <= 0 {
@@ -257,13 +256,5 @@ func downscaleNearest(src image.Image, maxW int) image.Image {
 	if newH < 1 {
 		newH = 1
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
-	for y := 0; y < newH; y++ {
-		sy := b.Min.Y + (y*h)/newH
-		for x := 0; x < newW; x++ {
-			sx := b.Min.X + (x*w)/newW
-			dst.Set(x, y, src.At(sx, sy))
-		}
-	}
-	return dst
+	return downscaleArea(src, newW, newH)
 }

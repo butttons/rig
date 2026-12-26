@@ -274,6 +274,17 @@ func TestStitchMP4MixedViewports(t *testing.T) {
 	if stats.Frames != 11 || stats.DurationMS <= 0 {
 		t.Fatalf("unexpected StitchMP4 stats: %+v", stats)
 	}
+	// Verify exact 8fps chapter StartMS timings in sorted order (desktop-login, mobile-checkout).
+	if len(stats.Timings) != 2 {
+		t.Fatalf("expected 2 segment timings, got %+v", stats.Timings)
+	}
+	if stats.Timings[0].Flow != "desktop-login" || stats.Timings[0].StartMS != 0 {
+		t.Fatalf("expected desktop-login StartMS=0, got %+v", stats.Timings[0])
+	}
+	// After 4 slate frames + 1 desktop frame = 5 frames @ 8fps -> 625ms.
+	if stats.Timings[1].Flow != "mobile-checkout" || stats.Timings[1].StartMS != 625 {
+		t.Fatalf("expected mobile-checkout StartMS=625, got %+v", stats.Timings[1])
+	}
 	info, err := os.Stat(outPath)
 	if err != nil || info.Size() == 0 {
 		t.Fatalf("expected non-empty suite.mp4, err=%v", err)
