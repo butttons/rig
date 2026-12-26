@@ -84,6 +84,7 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 
 	args := []string{
 		"--headless=new",
+		"--hide-scrollbars",
 		"--disable-gpu",
 		"--no-sandbox",
 		"--no-first-run",
