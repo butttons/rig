@@ -1,6 +1,7 @@
 package cdp
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -10,11 +11,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/butttons/rig/internal/driver"
+	"github.com/butttons/rig/internal/video"
 )
 
 // Compile-time checks that *Page implements driver.UIDriver and driver.BrowserDriver.
@@ -42,10 +45,49 @@ type Page struct {
 	externalReqs    []string
 	loadCh          chan struct{}
 	domCh           chan struct{}
+
+	recording       atomic.Bool
+	recordMu        sync.Mutex
+	recordFrames    []video.Frame
+	maxRecordFrames int
 }
 
 func (p *Page) handleEvent(method string, params json.RawMessage) {
 	switch method {
+	case "Page.screencastFrame":
+		if !p.recording.Load() {
+			return
+		}
+		var ev struct {
+			Data      string `json:"data"`
+			SessionID int    `json:"sessionId"`
+			Metadata  struct {
+				Timestamp float64 `json:"timestamp"`
+			} `json:"metadata"`
+		}
+		if json.Unmarshal(params, &ev) != nil {
+			return
+		}
+		// Immediately ack asynchronously so Chrome keeps streaming without
+		// deadlocking readLoop on a synchronous WebSocket round-trip.
+		ackID := ev.SessionID
+		go func() {
+			ackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = p.browser.send(ackCtx, p.sessionID, "Page.screencastFrameAck", map[string]any{
+				"sessionId": ackID,
+			}, nil)
+		}()
+		raw, err := base64.StdEncoding.DecodeString(ev.Data)
+		if err != nil || len(raw) == 0 {
+			return
+		}
+		ts := time.Now()
+		if ev.Metadata.Timestamp > 0 {
+			ts = time.UnixMicro(int64(ev.Metadata.Timestamp * 1e6))
+		}
+		p.appendRecordFrame(raw, ts)
+
 	case "Page.loadEventFired":
 		select {
 		case p.loadCh <- struct{}{}:
@@ -142,6 +184,74 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 			p.mu.Unlock()
 		}
 	}
+}
+
+func (p *Page) appendRecordFrame(data []byte, ts time.Time) {
+	p.recordMu.Lock()
+	defer p.recordMu.Unlock()
+	max := p.maxRecordFrames
+	if max <= 0 {
+		max = video.DefaultMaxFrames
+	}
+	if len(p.recordFrames) >= max {
+		return
+	}
+	if n := len(p.recordFrames); n > 0 && bytes.Equal(p.recordFrames[n-1].Data, data) {
+		return
+	}
+	p.recordFrames = append(p.recordFrames, video.Frame{Data: data, Timestamp: ts})
+}
+
+// StartRecording begins async CDP screencast capture off the critical path.
+// It is never called when recording is disabled.
+func (p *Page) StartRecording(ctx context.Context) error {
+	p.recordMu.Lock()
+	p.recordFrames = nil
+	p.maxRecordFrames = video.DefaultMaxFrames
+	p.recordMu.Unlock()
+
+	p.recording.Store(true)
+	if err := p.browser.send(ctx, p.sessionID, "Page.startScreencast", map[string]any{
+		"format":        "jpeg",
+		"quality":       75,
+		"everyNthFrame": 2,
+	}, nil); err != nil {
+		p.recording.Store(false)
+		return fmt.Errorf("startScreencast: %w", err)
+	}
+	return nil
+}
+
+// StopRecording stops CDP screencast capture and returns deduplicated JPEG frames.
+// If fewer than 2 screencast frames arrived (e.g. ultra-fast <100ms flows), it
+// captures one final JPEG screenshot so every UI flow produces a playable recording.
+func (p *Page) StopRecording(ctx context.Context) ([]video.Frame, error) {
+	if !p.recording.Swap(false) {
+		return nil, nil
+	}
+	_ = p.browser.send(ctx, p.sessionID, "Page.stopScreencast", nil, nil)
+
+	p.recordMu.Lock()
+	frames := p.recordFrames
+	p.recordFrames = nil
+	p.recordMu.Unlock()
+
+	if len(frames) < 2 {
+		var res struct {
+			Data string `json:"data"`
+		}
+		if err := p.browser.send(ctx, p.sessionID, "Page.captureScreenshot", map[string]any{
+			"format":  "jpeg",
+			"quality": 75,
+		}, &res); err == nil && res.Data != "" {
+			if raw, decErr := base64.StdEncoding.DecodeString(res.Data); decErr == nil && len(raw) > 0 {
+				if len(frames) == 0 || !bytes.Equal(frames[len(frames)-1].Data, raw) {
+					frames = append(frames, video.Frame{Data: raw, Timestamp: time.Now()})
+				}
+			}
+		}
+	}
+	return frames, nil
 }
 
 // ResetEvents clears accumulated console, 5xx, and external-request events.

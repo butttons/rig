@@ -29,7 +29,7 @@ import (
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.6.0"
+const version = "0.7.0"
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))
@@ -564,15 +564,35 @@ func cmdUp(args []string) int {
 }
 
 func cmdRun(args []string) int {
+	// Support bare --record (implies --record=auto) alongside --record <fmt> and --record=<fmt>.
+	normArgs := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--record" || a == "-record" {
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				normArgs = append(normArgs, "--record=auto")
+				continue
+			}
+		}
+		normArgs = append(normArgs, a)
+	}
+
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
 	flowFilter := fs.String("flow", "", "run only a specific flow ID")
 	actorFilter := fs.String("actor", "", "run only a specific actor name")
 	concurrency := fs.Int("concurrency", 0, "parallel worker count (default from rig.jsonc)")
+	recordFmt := fs.String("record", "", "record CDP flows to video/GIF (auto|mp4|gif; env RIG_RECORD)")
+	slowmo := fs.Int("slowmo", 0, "optional per-step delay in ms for UI/CDP steps (default 0)")
 	asJSON := fs.Bool("json", false, "output JSON report")
 	full := fs.Bool("full", false, "disable head+tail stdout bounding")
-	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig run [--flow <id>] [--actor <actor>] [--json]")
+	if err := fs.Parse(normArgs); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig run [--flow <id>] [--actor <actor>] [--record auto|mp4|gif] [--slowmo <ms>] [--json]")
+	}
+
+	recordVal := strings.TrimSpace(*recordFmt)
+	if recordVal == "" {
+		recordVal = strings.TrimSpace(os.Getenv("RIG_RECORD"))
 	}
 
 	cfg, _, err := loadConfigOrDefault(*cfgPath)
@@ -593,12 +613,14 @@ func cmdRun(args []string) int {
 	}
 
 	runOpts := runner.Options{
-		Config:      cfg,
-		Flows:       flows,
-		FlowFilter:  *flowFilter,
-		ActorFilter: *actorFilter,
-		Concurrency: *concurrency,
-		BaseDir:     filepath.Dir(*cfgPath),
+		Config:       cfg,
+		Flows:        flows,
+		FlowFilter:   *flowFilter,
+		ActorFilter:  *actorFilter,
+		Concurrency:  *concurrency,
+		BaseDir:      filepath.Dir(*cfgPath),
+		RecordFormat: recordVal,
+		SlowMoMS:     *slowmo,
 	}
 
 	// Avoid split-brain simulator state: if an external `rig sim` is already
@@ -647,8 +669,14 @@ func cmdRun(args []string) int {
 	var b strings.Builder
 	fmt.Fprintf(&b, "RIG MATRIX  total=%d passed=%d failed=%d duration=%dms\n", rep.Total, rep.Passed, rep.Failed, rep.DurationMS)
 	if rep.Visual != nil {
-		fmt.Fprintf(&b, "VISUAL      frames=%d matched=%d changed=%d new=%d invariants=%d filmstrip=%s\n",
-			rep.Visual.TotalFrames, rep.Visual.Matched, rep.Visual.Changed, rep.Visual.NewFrames, rep.Visual.InvariantErrs, rep.Visual.FilmstripPath)
+		if rep.Visual.TotalFrames > 0 {
+			fmt.Fprintf(&b, "VISUAL      frames=%d matched=%d changed=%d new=%d invariants=%d filmstrip=%s\n",
+				rep.Visual.TotalFrames, rep.Visual.Matched, rep.Visual.Changed, rep.Visual.NewFrames, rep.Visual.InvariantErrs, rep.Visual.FilmstripPath)
+		}
+		if len(rep.Visual.Videos) > 0 {
+			fmt.Fprintf(&b, "VIDEOS      count=%d dir=%s format=%s\n",
+				len(rep.Visual.Videos), filepath.Join(rep.Visual.OutDir, "videos"), rep.Visual.Videos[0].Format)
+		}
 	}
 	if len(rep.Clusters) > 0 {
 		b.WriteString("\nFailure Clusters:\n")

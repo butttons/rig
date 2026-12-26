@@ -22,6 +22,7 @@ import (
 	"github.com/butttons/rig/internal/driver"
 	"github.com/butttons/rig/internal/mote"
 	"github.com/butttons/rig/internal/sim"
+	"github.com/butttons/rig/internal/video"
 	"github.com/butttons/rig/internal/visual"
 )
 
@@ -34,11 +35,13 @@ type Options struct {
 	Browser     *cdp.Browser  // optional pre-launched Chromium instance (auto-launched if nil and any flow uses cdp.*)
 	Mote        *mote.Options // optional mote driver options override (used when cfg.Driver == "mote")
 	Visual      *visual.Store // optional visual diff store (defaults to rig/baselines & .rig/out)
-	FlowFilter  string
-	ActorFilter string
-	Concurrency int
-	BaseDir     string // optional config directory for resolving relative paths (e.g. cdp.upload_file)
-	Client      *http.Client
+	FlowFilter   string
+	ActorFilter  string
+	Concurrency  int
+	BaseDir      string // optional config directory for resolving relative paths (e.g. cdp.upload_file)
+	RecordFormat string // "", "auto", "mp4", or "gif"
+	SlowMoMS     int    // optional per-UI-step delay in milliseconds (default 0)
+	Client       *http.Client
 }
 
 // CaseResult is the outcome of running one (flow, actor) pair.
@@ -182,10 +185,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		moteOpts = &mo
 	}
 
+	recordFormat, err := video.ResolveFormat(opts.RecordFormat)
+	if err != nil {
+		return nil, err
+	}
+
 	visStore := opts.Visual
 	if visStore == nil && needsUI {
 		visStore = visual.NewStore("", "")
 	}
+
+	var encodeWG sync.WaitGroup
 
 	workerCount := concurrency
 	if workerCount > len(items) {
@@ -257,7 +267,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			localSim = ws.eng
 			runCfg = ws.cfg
 		}
-		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, items[idx])
+		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, recordFormat, opts.SlowMoMS, &encodeWG, items[idx])
 	}
 
 	var parallelIndices []int
@@ -304,6 +314,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}(indices)
 	}
 	wg.Wait()
+	encodeWG.Wait()
 
 	rep := &Report{
 		Total:      len(results),
@@ -312,7 +323,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	if visStore != nil {
 		vr := visStore.BuildReport()
-		if vr.TotalFrames > 0 {
+		if vr.TotalFrames > 0 || len(vr.Videos) > 0 {
 			_ = visStore.SaveReport(vr)
 			rep.Visual = vr
 		}
@@ -375,7 +386,7 @@ func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilt
 	return items
 }
 
-func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir string, item workItem) CaseResult {
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir, recordFormat string, slowMoMS int, encodeWG *sync.WaitGroup, item workItem) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		FlowID: item.flow.ID,
@@ -403,7 +414,55 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 	}
 
 	var ui driver.UIDriver
+	var cdpPage *cdp.Page
 	defer func() {
+		if cdpPage != nil && recordFormat != "" {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			frames, _ := cdpPage.StopRecording(stopCtx)
+			cancel()
+			if len(frames) > 0 && encodeWG != nil {
+				outDir := visual.DefaultOutDir
+				if visStore != nil && visStore.OutDir != "" {
+					outDir = visStore.OutDir
+				}
+				safeFlow := visual.SanitizeSegment(item.flow.ID)
+				safeActor := visual.SanitizeSegment(item.actorName)
+				fileName := fmt.Sprintf("%s--%s.%s", safeFlow, safeActor, recordFormat)
+				outPath := filepath.Join(outDir, "videos", fileName)
+				flowID := item.flow.ID
+				actorName := item.actorName
+				fmtName := recordFormat
+				store := visStore
+				encodeWG.Add(1)
+				go func() {
+					defer encodeWG.Done()
+					var encErr error
+					if fmtName == "mp4" {
+						encErr = video.EncodeMP4(frames, outPath)
+					} else {
+						encErr = video.EncodeGIF(frames, outPath)
+					}
+					if encErr != nil {
+						return
+					}
+					var size int64
+					if info, err := os.Stat(outPath); err == nil {
+						size = info.Size()
+					}
+					if store != nil {
+						store.RecordVideo(visual.VideoResult{
+							Flow:       flowID,
+							Actor:      actorName,
+							Format:     fmtName,
+							Path:       outPath,
+							Frames:     len(video.Deduplicate(frames)),
+							DurationMS: video.DurationMS(frames),
+							Bytes:      size,
+						})
+					}
+				}()
+			}
+		}
 		if ui != nil {
 			_ = ui.Close()
 		}
@@ -449,6 +508,10 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
 					break
 				}
+				if recordFormat != "" {
+					_ = pg.StartRecording(ctx)
+				}
+				cdpPage = pg
 				ui = pg
 			}
 		}
@@ -458,6 +521,12 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 			res.RootCause = err.Error()
 			res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
 			break
+		}
+		if slowMoMS > 0 && isUIStep(step.Kind) {
+			select {
+			case <-time.After(time.Duration(slowMoMS) * time.Millisecond):
+			case <-ctx.Done():
+			}
 		}
 	}
 	res.Duration = time.Since(start)

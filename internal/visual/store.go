@@ -36,7 +36,18 @@ type FrameResult struct {
 	Error          string                    `json:"error,omitempty"`
 }
 
-// RunReport summarizes all visual frames recorded in a run.
+// VideoResult captures metadata for a recorded flow video or GIF.
+type VideoResult struct {
+	Flow       string `json:"flow"`
+	Actor      string `json:"actor,omitempty"`
+	Format     string `json:"format"`
+	Path       string `json:"path"`
+	Frames     int    `json:"frames"`
+	DurationMS int64  `json:"duration_ms"`
+	Bytes      int64  `json:"bytes"`
+}
+
+// RunReport summarizes all visual frames and recordings in a run.
 type RunReport struct {
 	GeneratedAt   string        `json:"generated_at"`
 	BaselinesDir  string        `json:"baselines_dir"`
@@ -48,6 +59,7 @@ type RunReport struct {
 	InvariantErrs int           `json:"invariant_errors"`
 	FilmstripPath string        `json:"filmstrip_path,omitempty"`
 	Frames        []FrameResult `json:"frames"`
+	Videos        []VideoResult `json:"videos,omitempty"`
 }
 
 // Store manages baseline PNGs, actual run outputs, diffs, reports, and blessing.
@@ -57,6 +69,7 @@ type Store struct {
 
 	mu     sync.Mutex
 	frames []FrameResult
+	videos []VideoResult
 }
 
 // NewStore creates a Store with default directories when empty.
@@ -139,11 +152,20 @@ func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants [
 	return fr, nil
 }
 
-// BuildReport creates a sorted RunReport from all recorded frames.
+// RecordVideo appends a recorded video or GIF entry to the store.
+func (s *Store) RecordVideo(v VideoResult) {
+	s.mu.Lock()
+	s.videos = append(s.videos, v)
+	s.mu.Unlock()
+}
+
+// BuildReport creates a sorted RunReport from all recorded frames and videos.
 func (s *Store) BuildReport() *RunReport {
 	s.mu.Lock()
 	frames := make([]FrameResult, len(s.frames))
 	copy(frames, s.frames)
+	videos := make([]VideoResult, len(s.videos))
+	copy(videos, s.videos)
 	s.mu.Unlock()
 
 	sort.Slice(frames, func(i, j int) bool {
@@ -152,6 +174,15 @@ func (s *Store) BuildReport() *RunReport {
 		}
 		return frames[i].State < frames[j].State
 	})
+	sort.Slice(videos, func(i, j int) bool {
+		if videos[i].Flow != videos[j].Flow {
+			return videos[i].Flow < videos[j].Flow
+		}
+		if videos[i].Actor != videos[j].Actor {
+			return videos[i].Actor < videos[j].Actor
+		}
+		return videos[i].Path < videos[j].Path
+	})
 
 	rep := &RunReport{
 		GeneratedAt:  time.Now().UTC().Format(time.RFC3339),
@@ -159,6 +190,7 @@ func (s *Store) BuildReport() *RunReport {
 		OutDir:       s.OutDir,
 		TotalFrames:  len(frames),
 		Frames:       frames,
+		Videos:       videos,
 	}
 	for _, f := range frames {
 		switch f.Status {
@@ -262,6 +294,11 @@ func Bless(outDir, baselinesDir, filter string) ([]string, error) {
 	}
 	sort.Strings(blessed)
 	return blessed, nil
+}
+
+// SanitizeSegment normalizes a flow, state, or actor identifier for safe filenames.
+func SanitizeSegment(s string) string {
+	return sanitizeSegment(s)
 }
 
 func sanitizeSegment(s string) string {

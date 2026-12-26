@@ -174,3 +174,59 @@ func TestStoreFilmstripAndBless(t *testing.T) {
 		t.Fatalf("Bless mismatch: %v err=%v", blessed, err)
 	}
 }
+
+func TestFilmstripVideos(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "baselines")
+	outDir := filepath.Join(tmp, "out")
+	store := NewStore(baseDir, outDir)
+
+	mp4Path := filepath.Join(outDir, "videos", "login--admin.mp4")
+	gifPath := filepath.Join(outDir, "videos", "signup--guest.gif")
+	store.RecordVideo(VideoResult{
+		Flow:       "login",
+		Actor:      "admin",
+		Format:     "mp4",
+		Path:       mp4Path,
+		Frames:     12,
+		DurationMS: 850,
+		Bytes:      24576,
+	})
+	store.RecordVideo(VideoResult{
+		Flow:       "signup",
+		Actor:      "guest",
+		Format:     "gif",
+		Path:       gifPath,
+		Frames:     8,
+		DurationMS: 620,
+		Bytes:      18432,
+	})
+
+	rep := store.BuildReport()
+	if err := store.SaveReport(rep); err != nil {
+		t.Fatalf("SaveReport: %v", err)
+	}
+
+	htmlBytes, err := os.ReadFile(filepath.Join(outDir, "diff.html"))
+	if err != nil {
+		t.Fatalf("read diff.html: %v", err)
+	}
+	htmlStr := string(htmlBytes)
+	if !strings.Contains(htmlStr, `<video controls autoplay loop muted playsinline src="videos/login--admin.mp4"></video>`) {
+		t.Fatalf("expected embedded <video> tag for mp4, got:\n%s", htmlStr)
+	}
+	if !strings.Contains(htmlStr, `<img src="videos/signup--guest.gif" alt="signup (guest)">`) {
+		t.Fatalf("expected embedded <img> tag for gif, got:\n%s", htmlStr)
+	}
+
+	loaded, err := LoadReport(outDir)
+	if err != nil {
+		t.Fatalf("LoadReport: %v", err)
+	}
+	if len(loaded.Videos) != 2 {
+		t.Fatalf("expected 2 videos in report.json, got %+v", loaded.Videos)
+	}
+	if loaded.Videos[0].Flow != "login" || loaded.Videos[1].Flow != "signup" {
+		t.Fatalf("expected sorted videos in report.json, got %+v", loaded.Videos)
+	}
+}

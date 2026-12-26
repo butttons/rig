@@ -144,6 +144,30 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
     margin: 4px 0;
   }
   .inv-rule { color: #ff6b63; font-weight: 700; }
+  .videos { margin-bottom: 24px; }
+  .videos h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; color: var(--text); }
+  .video-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    gap: 16px;
+  }
+  .video-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .video-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .video-media { padding: 10px; background: #0b0d11; }
+  .video-media video, .video-media img { width: 100%; height: auto; display: block; border-radius: 4px; }
+  .video-meta { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -158,6 +182,29 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
   </div>
 </header>
 `)
+
+	if len(rep.Videos) > 0 {
+		b.WriteString(`<section class="videos"><h2>Recorded Flows</h2><div class="video-grid">`)
+		for _, v := range rep.Videos {
+			title := html.EscapeString(v.Flow)
+			if v.Actor != "" {
+				title += " (" + html.EscapeString(v.Actor) + ")"
+			}
+			relPath := videoRelPath(outDir, v.Path)
+			escapedSrc := html.EscapeString(relPath)
+			b.WriteString(`<div class="video-card">`)
+			fmt.Fprintf(&b, `<div class="video-head"><span class="frame-title">%s</span><span class="video-meta">%s &middot; %d frames &middot; %dms &middot; %.1f KB</span></div>`,
+				title, html.EscapeString(strings.ToUpper(v.Format)), v.Frames, v.DurationMS, float64(v.Bytes)/1024.0)
+			b.WriteString(`<div class="video-media">`)
+			if strings.EqualFold(filepath.Ext(v.Path), ".mp4") || strings.EqualFold(v.Format, "mp4") {
+				fmt.Fprintf(&b, `<video controls autoplay loop muted playsinline src="%s"></video>`, escapedSrc)
+			} else {
+				fmt.Fprintf(&b, `<img src="%s" alt="%s">`, escapedSrc, title)
+			}
+			b.WriteString(`</div></div>`)
+		}
+		b.WriteString(`</div></section>`)
+	}
 
 	if len(flagged) == 0 {
 		b.WriteString(`<div class="empty">All frames match baselines — 0 visual diffs, 0 invariant failures.</div>`)
@@ -214,6 +261,16 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
 		return "", err
 	}
 	return outPath, nil
+}
+
+func videoRelPath(outDir, videoPath string) string {
+	if videoPath == "" {
+		return ""
+	}
+	if rel, err := filepath.Rel(outDir, videoPath); err == nil {
+		return filepath.ToSlash(rel)
+	}
+	return filepath.ToSlash(videoPath)
 }
 
 func writeImgPane(b *strings.Builder, label, imgPath, emptyMsg string) {

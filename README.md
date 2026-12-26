@@ -130,6 +130,8 @@ Common flags:
 - `--listen <addr>` — Simulator listen address (for `rig sim`)
 - `--packs-dir <dir>` — Local override packs directory (for `rig sim`)
 - `--flow <id>` / `--actor <name>` / `--concurrency <n>` — Filter or tune `rig run`
+- `--record <auto|mp4|gif>` — Record CDP flows via async screencast to `.rig/out/videos/` (bare `--record` = `auto`; env `RIG_RECORD`; zero overhead when unset)
+- `--slowmo <ms>` — Optional per-step delay for UI/CDP steps during `rig run` (default: `0`)
 - `--dir <dir>` / `--open` — Visual output directory (default `.rig/out`) and open `diff.html` (`rig diff`)
 - `--out <dir>` / `--baselines <dir>` — Source and destination directories (`rig bless`)
 - `--json` — Full structured JSON output
@@ -173,7 +175,8 @@ Use `X-Rig-Namespace: <ns>` to isolate simulator state, faults, and ledger per n
 | `internal/sim` | SQLite-backed HTTP/SSE/Webhook simulator, CoW snapshots, HMAC/Stripe/Meta signers, and `/_sim/*` control plane |
 | `packs/` | Embedded declarative `.jsonc` packs (`stripe`, `resend`, `meta-graph`, `cf-analytics-engine`) |
 | `internal/runner` | Parallel `actors x flows` matrix runner with `<1ms` snapshot/restore isolation, `http`/`mcp`/`parity`/`cdp`/`sim.*` steps, and root-cause clustering |
-| `internal/cdp` | Raw Go CDP client over RFC 6455 WebSocket with incognito `BrowserContext` isolation and Chrome discovery (`RIG_CHROME_BIN`) |
+| `internal/cdp` | Raw Go CDP client over RFC 6455 WebSocket with incognito `BrowserContext` isolation, async screencast recording, and Chrome discovery (`RIG_CHROME_BIN`) |
+| `internal/video` | Zero-temp-file MJPEG-to-MP4 (`ffmpeg` stdin pipe, `-preset ultrafast`) and pure-Go animated GIF encoder with frame deduplication |
 | `internal/driver` | Shared `UIDriver` interface implemented by `internal/cdp` and `internal/mote` |
 | `internal/mote` | Optional mobile simulator driver shelling out to `mote` (`RIG_MOTE_BIN`) for iOS & Android |
 | `internal/visual` | PNG diffing, baseline store, and self-contained `.rig/out/diff.html` filmstrip generator |
