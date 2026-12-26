@@ -47,4 +47,10 @@ func TestCLISubcommands(t *testing.T) {
 	if code := runCLI([]string{"sim", "probe", "meta-graph", "GET", "/v25.0/me/accounts"}); code != 0 {
 		t.Fatalf("sim probe exited %d", code)
 	}
+	if code := runCLI([]string{"probe", "--offline", "--json"}); code != 0 {
+		t.Fatalf("probe --offline exited %d", code)
+	}
+	if code := runCLI([]string{"guide", "probe"}); code != 0 {
+		t.Fatalf("guide probe exited %d", code)
+	}
 }

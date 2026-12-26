@@ -31,15 +31,17 @@ type Page struct {
 	sessionID        string
 	releaseSem       func()
 
-	mu            sync.Mutex
-	closed        bool
-	allowExternal bool
-	lastStatus    int
-	consoleErrors []string
-	serverErrors  []string
-	externalReqs  []string
-	loadCh        chan struct{}
-	domCh         chan struct{}
+	mu              sync.Mutex
+	closed          bool
+	allowExternal   bool
+	lastStatus      int
+	lastViewport    *driver.Viewport
+	lastColorScheme string
+	consoleErrors   []string
+	serverErrors    []string
+	externalReqs    []string
+	loadCh          chan struct{}
+	domCh           chan struct{}
 }
 
 func (p *Page) handleEvent(method string, params json.RawMessage) {
@@ -170,12 +172,31 @@ func (p *Page) SetViewport(ctx context.Context, vp driver.Viewport) error {
 		dsf = 1
 	}
 	mobile := vp.Mobile || vp.Width <= 500
-	return p.browser.send(ctx, p.sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
-		"width":             vp.Width,
-		"height":            vp.Height,
-		"deviceScaleFactor": dsf,
-		"mobile":            mobile,
-	}, nil)
+	norm := driver.Viewport{
+		Width:             vp.Width,
+		Height:            vp.Height,
+		DeviceScaleFactor: dsf,
+		Mobile:            mobile,
+	}
+	p.mu.Lock()
+	if p.lastViewport != nil && *p.lastViewport == norm {
+		p.mu.Unlock()
+		return nil
+	}
+	p.mu.Unlock()
+
+	if err := p.browser.send(ctx, p.sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
+		"width":             norm.Width,
+		"height":            norm.Height,
+		"deviceScaleFactor": norm.DeviceScaleFactor,
+		"mobile":            norm.Mobile,
+	}, nil); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.lastViewport = &norm
+	p.mu.Unlock()
+	return nil
 }
 
 // SetColorScheme emulates prefers-color-scheme ("light" or "dark").
@@ -187,11 +208,24 @@ func (p *Page) SetColorScheme(ctx context.Context, scheme string) error {
 	if scheme != "light" && scheme != "dark" {
 		return fmt.Errorf("invalid color_scheme %q (expected light or dark)", scheme)
 	}
-	return p.browser.send(ctx, p.sessionID, "Emulation.setEmulatedMedia", map[string]any{
+	p.mu.Lock()
+	if p.lastColorScheme == scheme {
+		p.mu.Unlock()
+		return nil
+	}
+	p.mu.Unlock()
+
+	if err := p.browser.send(ctx, p.sessionID, "Emulation.setEmulatedMedia", map[string]any{
 		"features": []map[string]string{
 			{"name": "prefers-color-scheme", "value": scheme},
 		},
-	}, nil)
+	}, nil); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.lastColorScheme = scheme
+	p.mu.Unlock()
+	return nil
 }
 
 // Visit navigates to url, waits for load, and automatically runs universal invariants.
@@ -201,14 +235,35 @@ func (p *Page) Visit(ctx context.Context, rawURL string, opts driver.VisitOption
 	p.allowExternal = opts.AllowExternal
 	p.mu.Unlock()
 
-	if opts.Viewport != nil {
-		if err := p.SetViewport(ctx, *opts.Viewport); err != nil {
-			return nil, fmt.Errorf("set viewport: %w", err)
+	if opts.Viewport != nil && opts.ColorScheme != "" {
+		var vpErr, csErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			vpErr = p.SetViewport(ctx, *opts.Viewport)
+		}()
+		go func() {
+			defer wg.Done()
+			csErr = p.SetColorScheme(ctx, opts.ColorScheme)
+		}()
+		wg.Wait()
+		if vpErr != nil {
+			return nil, fmt.Errorf("set viewport: %w", vpErr)
 		}
-	}
-	if opts.ColorScheme != "" {
-		if err := p.SetColorScheme(ctx, opts.ColorScheme); err != nil {
-			return nil, fmt.Errorf("set color scheme: %w", err)
+		if csErr != nil {
+			return nil, fmt.Errorf("set color scheme: %w", csErr)
+		}
+	} else {
+		if opts.Viewport != nil {
+			if err := p.SetViewport(ctx, *opts.Viewport); err != nil {
+				return nil, fmt.Errorf("set viewport: %w", err)
+			}
+		}
+		if opts.ColorScheme != "" {
+			if err := p.SetColorScheme(ctx, opts.ColorScheme); err != nil {
+				return nil, fmt.Errorf("set color scheme: %w", err)
+			}
 		}
 	}
 
@@ -260,17 +315,8 @@ func (p *Page) Visit(ctx context.Context, rawURL string, opts driver.VisitOption
 		waitTimer.Stop()
 	}
 
-	// Brief settle tick for synchronous layout / microtasks.
-	select {
-	case <-time.After(50 * time.Millisecond):
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-
-	var title string
-	_ = p.evalJSON(ctx, `document.title || ""`, &title)
-
-	failures, err := p.CheckInvariants(ctx)
+	// Flush one animation frame + microtasks and evaluate title + DOM invariants in a single RPC.
+	title, failures, err := p.checkInvariants(ctx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -374,6 +420,63 @@ func (p *Page) AssertVisible(ctx context.Context, selector string) error {
 //   - no-horizontal-overflow
 //   - popovers-in-viewport
 func (p *Page) CheckInvariants(ctx context.Context) ([]driver.InvariantFailure, error) {
+	_, failures, err := p.checkInvariants(ctx, false)
+	return failures, err
+}
+
+func (p *Page) checkInvariants(ctx context.Context, awaitFrame bool) (string, []driver.InvariantFailure, error) {
+	var domCheck struct {
+		Title       string  `json:"title"`
+		ScrollWidth float64 `json:"scrollWidth"`
+		ClientWidth float64 `json:"clientWidth"`
+		InnerWidth  float64 `json:"innerWidth"`
+		InnerHeight float64 `json:"innerHeight"`
+		BadPopovers []struct {
+			Selector string  `json:"selector"`
+			Left     float64 `json:"left"`
+			Top      float64 `json:"top"`
+			Right    float64 `json:"right"`
+			Bottom   float64 `json:"bottom"`
+		} `json:"badPopovers"`
+	}
+	const jsSync = `(() => {
+		const de = document.documentElement;
+		const iw = window.innerWidth;
+		const ih = window.innerHeight;
+		const bad = [];
+		const sel = '[role="dialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]';
+		for (const el of document.querySelectorAll(sel)) {
+			const cs = getComputedStyle(el);
+			if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) continue;
+			const r = el.getBoundingClientRect();
+			if (r.width === 0 && r.height === 0) continue;
+			if (r.left < -1 || r.top < -1 || r.right > iw + 1 || r.bottom > ih + 1) {
+				bad.push({
+					selector: el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.getAttribute("role") ? '[role="' + el.getAttribute("role") + '"]' : ""),
+					left: Math.round(r.left * 10) / 10,
+					top: Math.round(r.top * 10) / 10,
+					right: Math.round(r.right * 10) / 10,
+					bottom: Math.round(r.bottom * 10) / 10
+				});
+			}
+		}
+		return {
+			title: document.title || "",
+			scrollWidth: de ? de.scrollWidth : 0,
+			clientWidth: de ? de.clientWidth : 0,
+			innerWidth: iw,
+			innerHeight: ih,
+			badPopovers: bad
+		};
+	})()`
+	js := jsSync
+	if awaitFrame {
+		js = `(async () => { await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0))); return ` + jsSync + `; })()`
+	}
+	if err := p.evalJSON(ctx, js, &domCheck); err != nil {
+		return "", nil, fmt.Errorf("check invariants DOM eval: %w", err)
+	}
+
 	var failures []driver.InvariantFailure
 
 	p.mu.Lock()
@@ -398,52 +501,6 @@ func (p *Page) CheckInvariants(ctx context.Context) ([]driver.InvariantFailure, 
 	}
 	p.mu.Unlock()
 
-	var domCheck struct {
-		ScrollWidth  float64 `json:"scrollWidth"`
-		ClientWidth  float64 `json:"clientWidth"`
-		InnerWidth   float64 `json:"innerWidth"`
-		InnerHeight  float64 `json:"innerHeight"`
-		BadPopovers  []struct {
-			Selector string  `json:"selector"`
-			Left     float64 `json:"left"`
-			Top      float64 `json:"top"`
-			Right    float64 `json:"right"`
-			Bottom   float64 `json:"bottom"`
-		} `json:"badPopovers"`
-	}
-	const js = `(() => {
-		const de = document.documentElement;
-		const iw = window.innerWidth;
-		const ih = window.innerHeight;
-		const bad = [];
-		const sel = '[role="dialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]';
-		for (const el of document.querySelectorAll(sel)) {
-			const cs = getComputedStyle(el);
-			if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) continue;
-			const r = el.getBoundingClientRect();
-			if (r.width === 0 && r.height === 0) continue;
-			if (r.left < -1 || r.top < -1 || r.right > iw + 1 || r.bottom > ih + 1) {
-				bad.push({
-					selector: el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.getAttribute("role") ? '[role="' + el.getAttribute("role") + '"]' : ""),
-					left: Math.round(r.left * 10) / 10,
-					top: Math.round(r.top * 10) / 10,
-					right: Math.round(r.right * 10) / 10,
-					bottom: Math.round(r.bottom * 10) / 10
-				});
-			}
-		}
-		return {
-			scrollWidth: de ? de.scrollWidth : 0,
-			clientWidth: de ? de.clientWidth : 0,
-			innerWidth: iw,
-			innerHeight: ih,
-			badPopovers: bad
-		};
-	})()`
-	if err := p.evalJSON(ctx, js, &domCheck); err != nil {
-		return failures, fmt.Errorf("check invariants DOM eval: %w", err)
-	}
-
 	if domCheck.ScrollWidth > domCheck.ClientWidth+1 {
 		failures = append(failures, driver.InvariantFailure{
 			Rule:    "no-horizontal-overflow",
@@ -458,7 +515,7 @@ func (p *Page) CheckInvariants(ctx context.Context) ([]driver.InvariantFailure, 
 		})
 	}
 
-	return failures, nil
+	return domCheck.Title, failures, nil
 }
 
 // Screenshot captures a PNG screenshot of the current page.
@@ -729,7 +786,14 @@ func (p *Page) EmulateMedia(ctx context.Context, opts driver.MediaOptions) error
 	if len(params) == 0 {
 		return nil
 	}
-	return p.browser.send(ctx, p.sessionID, "Emulation.setEmulatedMedia", params, nil)
+	if err := p.browser.send(ctx, p.sessionID, "Emulation.setEmulatedMedia", params, nil); err != nil {
+		return err
+	}
+	// Invalidate cached color scheme because setEmulatedMedia replaces the feature list.
+	p.mu.Lock()
+	p.lastColorScheme = ""
+	p.mu.Unlock()
+	return nil
 }
 
 // Hover computes the center of selector via getBoundingClientRect() and dispatches mouseMoved.
@@ -863,6 +927,7 @@ func (p *Page) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
 	})()`, string(selJSON), string(txtJSON), string(stateJSON))
 
 	var lastReason string
+	polls := 0
 	for {
 		var res struct {
 			Done   bool   `json:"done"`
@@ -888,8 +953,16 @@ func (p *Page) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
 			return fmt.Errorf("wait_for timed out after %s waiting for %s to be %s (%s)", timeout, target, state, lastReason)
 		}
 
+		polls++
+		interval := 15 * time.Millisecond
+		if polls > 15 {
+			interval = 50 * time.Millisecond
+		} else if polls > 5 {
+			interval = 30 * time.Millisecond
+		}
+
 		select {
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(interval):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -1026,7 +1099,7 @@ func (p *Page) Close() error {
 	p.browser.setHandler(p.sessionID, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = p.browser.send(ctx, "", "Target.closeTarget", map[string]any{"targetId": p.targetID}, nil)
+	// Target.disposeBrowserContext closes all targets owned by this incognito context in one RPC.
 	_ = p.browser.send(ctx, "", "Target.disposeBrowserContext", map[string]any{"browserContextId": p.browserContextID}, nil)
 	if p.releaseSem != nil {
 		p.releaseSem()

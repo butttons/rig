@@ -15,6 +15,7 @@ Repository guide for AI coding agents and contributors working in `rig`.
 | `internal/config` | Typed config/pack/flow structs (`types.go`) and strict JSON-pointer validation (`validate.go`). |
 | `schemas/` | Embedded JSON Schemas (`config.schema.json`, `pack.schema.json`, `flow.schema.json`) exposed via `rig schema`. |
 | `internal/pgproxy` | Wire-level `pgproto3/v2` Postgres proxy (Simple + Extended Query), query classifier, TTL read cache with no write invalidation, `fresh_marker` bypass, `/_pg/stats`. |
+| `internal/probe` | Deterministic simulator drift detection (`rig probe --offline` structural/schema checks and `--live` read-only JSON key-shape/type comparison with zero PII/secret leakage). |
 | `internal/sim` | Generic SQLite-backed HTTP/SSE/Webhook simulator (`engine.go`), template interpolation (`template.go`), HMAC/Stripe/Meta signers (`signer.go`), and `/_sim/*` control plane. |
 | `packs/` | Embedded declarative `.jsonc` packs (`stripe`, `resend`, `meta-graph`, `cf-analytics-engine`) loaded via `//go:embed`. |
 | `internal/runner` | Parallel `actors x flows` matrix runner with `<1ms` snapshot/restore isolation, `serial` flow support, `http`/`mcp`/`parity`/`cdp`/`sim.*` steps, and root-cause clustering. |

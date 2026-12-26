@@ -89,11 +89,23 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-background-networking",
+		"--disable-background-timer-throttling",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding",
+		"--disable-ipc-flooding-protection",
+		"--disable-hang-monitor",
+		"--disable-client-side-phishing-detection",
+		"--disable-popup-blocking",
+		"--disable-prompt-on-repost",
 		"--disable-component-update",
 		"--disable-sync",
 		"--disable-extensions",
 		"--disable-default-apps",
 		"--disable-dev-shm-usage",
+		"--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,InterestFeedContentSuggestions",
+		"--metrics-recording-only",
+		"--password-store=basic",
+		"--use-mock-keychain",
 		"--mute-audio",
 		"--remote-debugging-port=0",
 		"--user-data-dir=" + userDataDir,
@@ -354,10 +366,22 @@ func (b *Browser) NewPage(ctx context.Context) (*Page, error) {
 	}
 	b.setHandler(aRes.SessionID, p.handleEvent)
 
-	for _, domain := range []string{"Page.enable", "Runtime.enable", "Network.enable"} {
-		if err := b.send(ctx, aRes.SessionID, domain, nil, nil); err != nil {
+	// Pipeline domain enablement concurrently over the single CDP WebSocket.
+	domains := []string{"Page.enable", "Runtime.enable", "Network.enable"}
+	errs := make([]error, len(domains))
+	var wg sync.WaitGroup
+	wg.Add(len(domains))
+	for i, domain := range domains {
+		go func(idx int, method string) {
+			defer wg.Done()
+			errs[idx] = b.send(ctx, aRes.SessionID, method, nil, nil)
+		}(i, domain)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
 			_ = p.Close()
-			return nil, fmt.Errorf("%s: %w", domain, err)
+			return nil, fmt.Errorf("%s: %w", domains[i], err)
 		}
 	}
 	return p, nil

@@ -112,6 +112,7 @@ Every pack is composed from 5 generic primitives: `tables`, `routes` (`select`, 
 ```text
 rig doctor [flags]                  Fast <1s environment & config preflight
 rig validate [flags]                Validate rig.jsonc, packs, and flows
+rig probe [--offline|--live] [flags] Detect structural or live upstream API drift (read-only)
 rig up [flags]                      Start simulator + optional pg-proxy
 rig sim [flags]                     Start standalone stateful HTTP/SSE/webhook simulator
 rig sim probe <pack> <METHOD> <p>   In-process pack probe (no server required)

@@ -17,6 +17,7 @@ Core Laws:
 Quick Start:
   rig doctor                                        # <1s local environment & config check
   rig validate                                      # validate rig.jsonc, packs, and flows
+  rig probe [--offline | --live] [--json]           # detect simulator pack / live API drift
   rig sim probe meta-graph GET /v25.0/me/accounts   # <1s in-process pack probe
   rig sim --listen 127.0.0.1:18080                  # start stateful HTTP/SSE/webhook simulator
   rig up                                            # start simulator + optional pg-proxy
@@ -25,7 +26,7 @@ Quick Start:
   rig bless [filter]                                # promote .rig/out/actual -> rig/baselines
 
 Topics:
-  rig guide overview | packs | flows | cdp | mote | pg-proxy | sim
+  rig guide overview | packs | flows | cdp | mote | pg-proxy | sim | probe
   rig schema config  | pack  | flow`,
 
 	"packs": `# rig packs — Pure-JSONC Declarative API Simulators
@@ -48,6 +49,45 @@ Next:
   rig sim probe stripe GET /v1/customers
   rig sim probe meta-graph GET /v25.0/me/accounts
   rig schema pack`,
+
+	"probe": `# rig probe — Deterministic Simulator Drift Detection
+
+Usage:
+  rig probe [--config rig.jsonc] [--offline | --live] [--json] [--full]
+
+Modes:
+  --offline (default)  Zero-network structural validation of all configured packs:
+                       JSONC/schema checks, duplicate route detection, response/fault
+                       JSON serializability, in-memory SQLite DDL/seed compilation,
+                       and optional route response_schema validation.
+  --live               Executes configured read-only GET probes (from rig.jsonc
+                       probes[] or pack route probe blocks) against live upstream
+                       endpoints and compares HTTP status class, Content-Type, and
+                       recursive JSON key-shape/types against simulated pack responses.
+
+Safety & Privacy Guarantees:
+  - Read-only enforcement: only GET probes are permitted (non-GET is rejected).
+  - Secret expansion: headers and URLs support ${ENV_VAR} expansion at runtime.
+  - Zero PII / zero secret leakage: reports ONLY JSON paths (e.g. $.data[].id),
+    JSON types (string/number/boolean/array/object/null), status classes (2xx),
+    and media types — never raw response values or secret header values.
+
+Example rig.jsonc probe entry:
+  "probes": [
+    {
+      "name": "stripe-customers",
+      "method": "GET",
+      "url": "https://api.stripe.com/v1/customers?limit=1",
+      "headers": { "Authorization": "Bearer ${STRIPE_SECRET_KEY}" },
+      "pack": "stripe",
+      "route": "/v1/customers"
+    }
+  ]
+
+Next:
+  rig probe --offline --json
+  rig probe --live --json
+  rig schema config`,
 
 	"flows": `# rig flows — Parallel Actor x Flow Matrix Runner
 

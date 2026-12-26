@@ -24,6 +24,20 @@ type Config struct {
 	Sim         *SimConfig               `json:"sim,omitempty"`
 	Surfaces    map[string]SurfaceConfig `json:"surfaces,omitempty"`
 	Actors      map[string]ActorConfig   `json:"actors,omitempty"`
+	Probes      []ProbeSpec              `json:"probes,omitempty"`
+}
+
+// ProbeSpec defines a read-only live drift-detection probe against an upstream endpoint.
+type ProbeSpec struct {
+	Name              string            `json:"name,omitempty"`
+	Method            string            `json:"method,omitempty"` // must be "GET" (defaults to "GET")
+	URL               string            `json:"url"`
+	Headers           map[string]string `json:"headers,omitempty"` // supports ${ENV_VAR} expansion
+	Pack              string            `json:"pack,omitempty"`
+	Route             string            `json:"route,omitempty"`
+	ExpectShape       any               `json:"expect_shape,omitempty"`
+	ExpectStatusClass string            `json:"expect_status_class,omitempty"` // e.g. "2xx"
+	TimeoutMS         int               `json:"timeout_ms,omitempty"`
 }
 
 // MoteConfig configures the optional mote mobile simulator driver (driver: "mote").
@@ -132,6 +146,8 @@ type RouteSpec struct {
 	Events         []SSEEventSpec    `json:"events,omitempty"`
 	RequiredFields []string          `json:"required_fields,omitempty"`
 	RecordLedger   *bool             `json:"record_ledger,omitempty"`
+	ResponseSchema map[string]any    `json:"response_schema,omitempty"`
+	Probe          *ProbeSpec        `json:"probe,omitempty"`
 }
 
 // SSEEventSpec defines a single Server-Sent Event emitted by an sse route.

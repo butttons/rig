@@ -21,6 +21,7 @@ import (
 	"github.com/butttons/rig/internal/guide"
 	"github.com/butttons/rig/internal/mote"
 	"github.com/butttons/rig/internal/pgproxy"
+	"github.com/butttons/rig/internal/probe"
 	"github.com/butttons/rig/internal/runner"
 	"github.com/butttons/rig/internal/sim"
 	"github.com/butttons/rig/internal/visual"
@@ -28,7 +29,7 @@ import (
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))
@@ -50,6 +51,8 @@ func runCLI(args []string) int {
 		return cmdSchema(args[1:])
 	case "validate":
 		return cmdValidate(args[1:])
+	case "probe":
+		return cmdProbe(args[1:])
 	case "doctor":
 		return cmdDoctor(args[1:])
 	case "sim":
@@ -798,5 +801,95 @@ func cmdBless(args []string) int {
 		fmt.Fprintf(&b, "  + %s\n", p)
 	}
 	printText(os.Stdout, b.String(), *full, "rig run", "rig diff")
+	return 0
+}
+
+func cmdProbe(args []string) int {
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
+	offline := fs.Bool("offline", false, "run offline structural & schema pack checks (default)")
+	live := fs.Bool("live", false, "run read-only live upstream drift checks against simulated packs")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	full := fs.Bool("full", false, "disable head+tail stdout bounding")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig probe [--config rig.jsonc] [--offline | --live] [--json]")
+	}
+	if *offline && *live {
+		return printCLIError(os.Stderr, "--offline and --live are mutually exclusive", "pass either --offline (default) or --live", "rig probe --offline", "rig probe --live")
+	}
+
+	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect config errors", "rig validate")
+	}
+
+	_, loadedPacks, err := packs.LoadAll(cfg.Sim.PacksDir)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect pack errors", "rig validate")
+	}
+
+	rep, err := probe.Run(context.Background(), probe.Options{
+		Config: cfg,
+		Packs:  loadedPacks,
+		Live:   *live,
+	})
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate` and check probe configuration", "rig validate", "rig guide probe")
+	}
+
+	if *asJSON {
+		_ = printJSON(os.Stdout, rep, *full)
+		if !rep.OK {
+			return 1
+		}
+		return 0
+	}
+
+	var b strings.Builder
+	statusWord := "OK"
+	if !rep.OK {
+		statusWord = "DRIFT"
+		if rep.Errors > 0 && rep.Drifted == 0 {
+			statusWord = "FAIL"
+		}
+	}
+	fmt.Fprintf(&b, "RIG PROBE [%s]  %s  total=%d passed=%d drifted=%d errors=%d duration=%dms\n",
+		strings.ToUpper(rep.Mode), statusWord, rep.Total, rep.Passed, rep.Drifted, rep.Errors, rep.DurationMS)
+	for _, c := range rep.Checks {
+		if c.Status == "ok" && !isTTY(os.Stdout) {
+			continue
+		}
+		fmt.Fprintf(&b, "  %-5s  %s", strings.ToUpper(c.Status), c.Name)
+		if c.StatusClass != "" {
+			fmt.Fprintf(&b, " (%s %s)", c.StatusClass, c.ContentType)
+		}
+		b.WriteByte('\n')
+		for _, f := range c.Findings {
+			if f.Path != "" {
+				fmt.Fprintf(&b, "         [%s] %s: %s\n", f.Kind, f.Path, f.Message)
+			} else {
+				fmt.Fprintf(&b, "         [%s] %s\n", f.Kind, f.Message)
+			}
+		}
+	}
+
+	var next []string
+	if rep.Mode == "offline" {
+		if rep.OK {
+			next = []string{"rig probe --live", "rig validate", "rig run"}
+		} else {
+			next = []string{"rig validate", "rig schema pack", "rig guide probe"}
+		}
+	} else {
+		if rep.OK {
+			next = []string{"rig run", "rig probe --offline"}
+		} else {
+			next = []string{"rig probe --live --json", "rig guide probe"}
+		}
+	}
+	printText(os.Stdout, b.String(), *full, next...)
+	if !rep.OK {
+		return 1
+	}
 	return 0
 }

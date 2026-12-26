@@ -93,6 +93,28 @@
           }
         }
       }
+    },
+    "probes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["url"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "method": { "type": "string", "enum": ["GET"], "default": "GET" },
+          "url": { "type": "string", "minLength": 1 },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "pack": { "type": "string" },
+          "route": { "type": "string" },
+          "expect_shape": {},
+          "expect_status_class": { "type": "string", "enum": ["1xx", "2xx", "3xx", "4xx", "5xx"] },
+          "timeout_ms": { "type": "integer", "minimum": 1 }
+        }
+      }
     }
   }
 }

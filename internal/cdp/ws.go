@@ -24,10 +24,12 @@ const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 // local Chrome DevTools Protocol (ws:// loopback, masked text frames, ping/pong,
 // fragmented frame reassembly, and 64-bit extended lengths for PNG screenshots).
 type wsConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	wmu    sync.Mutex
-	closed bool
+	conn     net.Conn
+	br       *bufio.Reader
+	wmu      sync.Mutex
+	maskSeed uint64
+	writeBuf []byte
+	closed   bool
 }
 
 func dialWS(ctx context.Context, rawURL string) (*wsConn, error) {
@@ -87,7 +89,25 @@ func dialWS(ctx context.Context, rawURL string) (*wsConn, error) {
 		return nil, errors.New("websocket handshake: invalid Sec-WebSocket-Accept")
 	}
 
-	return &wsConn{conn: conn, br: br}, nil
+	var seedBytes [8]byte
+	_, _ = rand.Read(seedBytes[:])
+	seed := binary.LittleEndian.Uint64(seedBytes[:])
+	if seed == 0 {
+		seed = 0x9e3779b97f4a7c15
+	}
+	return &wsConn{conn: conn, br: br, maskSeed: seed}, nil
+}
+
+func (c *wsConn) nextMask() [4]byte {
+	x := c.maskSeed
+	x ^= x >> 12
+	x ^= x << 25
+	x ^= x >> 27
+	c.maskSeed = x
+	v := uint32((x * 2685821657736338717) >> 32)
+	var m [4]byte
+	binary.LittleEndian.PutUint32(m[:], v)
+	return m
 }
 
 func (c *wsConn) WriteText(payload []byte) error {
@@ -101,45 +121,44 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 		return net.ErrClosed
 	}
 
-	var hdr bytes.Buffer
-	hdr.WriteByte(0x80 | opcode) // FIN=1
-
 	n := len(payload)
+	hdrLen := 6
+	if n > 125 && n <= 65535 {
+		hdrLen = 8
+	} else if n > 65535 {
+		hdrLen = 14
+	}
+	total := hdrLen + n
+	if cap(c.writeBuf) < total {
+		c.writeBuf = make([]byte, total)
+	}
+	buf := c.writeBuf[:total]
+	buf[0] = 0x80 | opcode // FIN=1
+
+	off := 2
 	switch {
 	case n <= 125:
-		hdr.WriteByte(0x80 | byte(n))
+		buf[1] = 0x80 | byte(n)
 	case n <= 65535:
-		hdr.WriteByte(0x80 | 126)
-		var b [2]byte
-		binary.BigEndian.PutUint16(b[:], uint16(n))
-		hdr.Write(b[:])
+		buf[1] = 0x80 | 126
+		binary.BigEndian.PutUint16(buf[2:4], uint16(n))
+		off = 4
 	default:
-		hdr.WriteByte(0x80 | 127)
-		var b [8]byte
-		binary.BigEndian.PutUint64(b[:], uint64(n))
-		hdr.Write(b[:])
+		buf[1] = 0x80 | 127
+		binary.BigEndian.PutUint64(buf[2:10], uint64(n))
+		off = 10
 	}
 
-	var mask [4]byte
-	if _, err := rand.Read(mask[:]); err != nil {
-		return err
-	}
-	hdr.Write(mask[:])
+	mask := c.nextMask()
+	copy(buf[off:off+4], mask[:])
+	off += 4
 
-	masked := make([]byte, n)
 	for i := 0; i < n; i++ {
-		masked[i] = payload[i] ^ mask[i&3]
+		buf[off+i] = payload[i] ^ mask[i&3]
 	}
 
-	if _, err := c.conn.Write(hdr.Bytes()); err != nil {
-		return err
-	}
-	if n > 0 {
-		if _, err := c.conn.Write(masked); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := c.conn.Write(buf)
+	return err
 }
 
 func (c *wsConn) ReadMessage() ([]byte, error) {

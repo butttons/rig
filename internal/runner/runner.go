@@ -88,16 +88,19 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
-	client := opts.Client
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
 	concurrency := opts.Concurrency
 	if concurrency <= 0 {
 		concurrency = cfg.Concurrency
 	}
 	if concurrency <= 0 {
 		concurrency = 8
+	}
+	client := opts.Client
+	if client == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConns = concurrency * 4
+		tr.MaxIdleConnsPerHost = concurrency * 2
+		client = &http.Client{Timeout: 10 * time.Second, Transport: tr}
 	}
 
 	items := buildMatrix(cfg, opts.Flows, opts.FlowFilter, opts.ActorFilter)
@@ -107,32 +110,49 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return &Report{DurationMS: time.Since(start).Milliseconds()}, nil
 	}
 
+	itemNeedsUI := make([]bool, len(items))
 	needsUI := false
-	for _, it := range items {
+	for i, it := range items {
 		for _, st := range it.flow.Steps {
 			if strings.HasPrefix(st.Kind, "cdp.") {
+				itemNeedsUI[i] = true
 				needsUI = true
 				break
 			}
-		}
-		if needsUI {
-			break
 		}
 	}
 
 	useMote := cfg.Driver == "mote"
 	needsCDP := needsUI && !useMote
 
+	// Launch headless Chromium asynchronously so non-CDP flows (http, mcp, parity, sim.*)
+	// run immediately at t=0 in parallel with browser startup.
 	browser := opts.Browser
 	var browserLaunchErr error
+	var browserReady chan struct{}
 	if needsCDP && browser == nil {
-		b, err := cdp.Launch(ctx, cdp.Options{MaxTabs: concurrency})
-		if err != nil {
-			browserLaunchErr = err
-		} else {
-			browser = b
-			defer browser.Close()
+		browserReady = make(chan struct{})
+		go func() {
+			defer close(browserReady)
+			b, err := cdp.Launch(ctx, cdp.Options{MaxTabs: concurrency})
+			if err != nil {
+				browserLaunchErr = err
+			} else {
+				browser = b
+			}
+		}()
+		defer func() {
+			<-browserReady
+			if browser != nil {
+				_ = browser.Close()
+			}
+		}()
+	}
+	getBrowser := func() (*cdp.Browser, error) {
+		if browserReady != nil {
+			<-browserReady
 		}
+		return browser, browserLaunchErr
 	}
 
 	var moteOpts *mote.Options
@@ -197,6 +217,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	sem := make(chan struct{}, workerCount)
 	execIdx := func(idx int) {
+		var curBrowser *cdp.Browser
+		var curBrowserErr error
+		if itemNeedsUI[idx] && needsCDP {
+			// Wait for browser startup before occupying a worker slot so non-CDP flows
+			// can drain concurrently while Chromium is booting.
+			curBrowser, curBrowserErr = getBrowser()
+		}
+
 		sem <- struct{}{}
 		defer func() { <-sem }()
 
@@ -211,7 +239,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			localSim = ws.eng
 			runCfg = ws.cfg
 		}
-		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, browser, browserLaunchErr, moteOpts, visStore, opts.BaseDir, items[idx])
+		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, items[idx])
 	}
 
 	var parallelIndices []int
@@ -227,6 +255,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			parallelIndices = append(parallelIndices, i)
 		}
 	}
+
+	// Longest-processing-time-first ordering for parallel flows: launch non-UI flows
+	// immediately while Chrome boots, and dispatch heaviest UI flows first once ready
+	// to minimize multi-wave tail latency.
+	sort.SliceStable(parallelIndices, func(a, b int) bool {
+		ia, ib := parallelIndices[a], parallelIndices[b]
+		if itemNeedsUI[ia] != itemNeedsUI[ib] {
+			return !itemNeedsUI[ia]
+		}
+		return len(items[ia].flow.Steps) > len(items[ib].flow.Steps)
+	})
 
 	var wg sync.WaitGroup
 	for _, idx := range parallelIndices {

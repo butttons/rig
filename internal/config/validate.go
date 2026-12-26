@@ -121,6 +121,63 @@ func ValidateConfig(file string, cfg *Config) []ValidationError {
 			})
 		}
 	}
+	for i, pr := range cfg.Probes {
+		errs = append(errs, validateProbeSpec(file, fmt.Sprintf("/probes/%d", i), pr)...)
+	}
+	return errs
+}
+
+var (
+	reEnvVarPlaceholder = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
+	validStatusClasses  = map[string]bool{"": true, "1xx": true, "2xx": true, "3xx": true, "4xx": true, "5xx": true}
+)
+
+func validateProbeSpec(file, ptr string, pr ProbeSpec) []ValidationError {
+	var errs []ValidationError
+	method := strings.ToUpper(strings.TrimSpace(pr.Method))
+	if method != "" && method != "GET" {
+		errs = append(errs, ValidationError{
+			File:    file,
+			Pointer: ptr + "/method",
+			Message: fmt.Sprintf("probe method %q is not read-only (only GET is allowed)", pr.Method),
+			Hint:    `set "method": "GET" (live probes are strictly read-only)`,
+		})
+	}
+	rawURL := strings.TrimSpace(pr.URL)
+	if rawURL == "" {
+		errs = append(errs, ValidationError{
+			File:    file,
+			Pointer: ptr + "/url",
+			Message: "probe url is required",
+			Hint:    `set "url": "https://api.example.com/v1/resource"`,
+		})
+	} else {
+		sanitized := reEnvVarPlaceholder.ReplaceAllString(rawURL, "placeholder")
+		if u, err := url.Parse(sanitized); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: ptr + "/url",
+				Message: fmt.Sprintf("invalid probe url %q", rawURL),
+				Hint:    `use a full http:// or https:// URL`,
+			})
+		}
+	}
+	if !validStatusClasses[strings.ToLower(strings.TrimSpace(pr.ExpectStatusClass))] {
+		errs = append(errs, ValidationError{
+			File:    file,
+			Pointer: ptr + "/expect_status_class",
+			Message: fmt.Sprintf("invalid expect_status_class %q (expected 1xx, 2xx, 3xx, 4xx, or 5xx)", pr.ExpectStatusClass),
+			Hint:    `set "expect_status_class": "2xx"`,
+		})
+	}
+	if pr.TimeoutMS < 0 {
+		errs = append(errs, ValidationError{
+			File:    file,
+			Pointer: ptr + "/timeout_ms",
+			Message: fmt.Sprintf("timeout_ms must be >= 0, got %d", pr.TimeoutMS),
+			Hint:    `set a positive timeout in milliseconds, e.g. 5000`,
+		})
+	}
 	return errs
 }
 
@@ -238,6 +295,9 @@ func ValidatePack(file string, p *Pack) []ValidationError {
 				Message: fmt.Sprintf("invalid HTTP status %d", r.Status),
 				Hint:    "use a valid HTTP status code between 100 and 599",
 			})
+		}
+		if r.Probe != nil {
+			errs = append(errs, validateProbeSpec(file, ptr+"/probe", *r.Probe)...)
 		}
 	}
 
