@@ -1,0 +1,290 @@
+{
+  // Declarative Stripe API simulator pack (customers, subscriptions, checkout, portal, webhooks)
+  "name": "stripe",
+  "description": "Local Stripe API v1 simulator with customers, subscriptions, checkout sessions, billing portal, and webhook signing.",
+  "tables": [
+    {
+      "name": "customers",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "email", "type": "TEXT" },
+        { "name": "name", "type": "TEXT" },
+        { "name": "metadata", "type": "JSON" },
+        { "name": "created", "type": "INTEGER" }
+      ],
+      "seed": [
+        {
+          "id": "cus_rig_default",
+          "email": "owner@rig.local",
+          "name": "Rig Default Customer",
+          "metadata": { "tenant": "tenant_default" },
+          "created": 1735689600
+        }
+      ]
+    },
+    {
+      "name": "subscriptions",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "customer", "type": "TEXT" },
+        { "name": "price_id", "type": "TEXT" },
+        { "name": "status", "type": "TEXT" },
+        { "name": "cancel_at_period_end", "type": "BOOLEAN" },
+        { "name": "metadata", "type": "JSON" },
+        { "name": "created", "type": "INTEGER" }
+      ],
+      "seed": [
+        {
+          "id": "sub_rig_active",
+          "customer": "cus_rig_default",
+          "price_id": "price_pro_monthly",
+          "status": "active",
+          "cancel_at_period_end": false,
+          "metadata": { "plan": "pro" },
+          "created": 1735689600
+        }
+      ]
+    },
+    {
+      "name": "checkout_sessions",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "customer", "type": "TEXT" },
+        { "name": "mode", "type": "TEXT" },
+        { "name": "status", "type": "TEXT" },
+        { "name": "url", "type": "TEXT" },
+        { "name": "success_url", "type": "TEXT" },
+        { "name": "cancel_url", "type": "TEXT" }
+      ]
+    },
+    {
+      "name": "portal_sessions",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "customer", "type": "TEXT" },
+        { "name": "return_url", "type": "TEXT" },
+        { "name": "url", "type": "TEXT" }
+      ]
+    }
+  ],
+  "routes": [
+    // Customers
+    {
+      "method": "GET",
+      "path": "/v1/customers",
+      "op": "select",
+      "table": "customers",
+      "response": { "object": "list", "data": "{{rows}}", "has_more": false }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/customers",
+      "op": "insert",
+      "table": "customers",
+      "status": 200,
+      "values": {
+        "id": "cus_{{uuid}}",
+        "email": "{{body.email}}",
+        "name": "{{body.name}}",
+        "metadata": "{{body.metadata}}",
+        "created": "{{unix}}"
+      },
+      "response": {
+        "id": "{{row.id}}",
+        "object": "customer",
+        "email": "{{row.email}}",
+        "name": "{{row.name}}",
+        "metadata": "{{row.metadata}}",
+        "created": "{{row.created}}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/customers/:id",
+      "op": "select",
+      "table": "customers",
+      "where": { "id": "{{params.id}}" },
+      "single": true,
+      "not_found_status": 404,
+      "not_found_body": { "error": { "type": "invalid_request_error", "code": "resource_missing", "message": "No such customer" } },
+      "response": {
+        "id": "{{row.id}}",
+        "object": "customer",
+        "email": "{{row.email}}",
+        "name": "{{row.name}}",
+        "metadata": "{{row.metadata}}",
+        "created": "{{row.created}}"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/customers/:id",
+      "op": "delete",
+      "table": "customers",
+      "where": { "id": "{{params.id}}" },
+      "single": true,
+      "response": { "id": "{{params.id}}", "object": "customer", "deleted": true }
+    },
+
+    // Subscriptions
+    {
+      "method": "GET",
+      "path": "/v1/subscriptions",
+      "op": "select",
+      "table": "subscriptions",
+      "where": { "customer": "{{query.customer}}" },
+      "response": { "object": "list", "data": "{{rows}}", "has_more": false }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/subscriptions",
+      "op": "insert",
+      "table": "subscriptions",
+      "status": 200,
+      "required_fields": ["customer"],
+      "values": {
+        "id": "sub_{{uuid}}",
+        "customer": "{{body.customer}}",
+        "price_id": "{{body.price_id}}",
+        "status": "active",
+        "cancel_at_period_end": false,
+        "metadata": "{{body.metadata}}",
+        "created": "{{unix}}"
+      },
+      "response": {
+        "id": "{{row.id}}",
+        "object": "subscription",
+        "customer": "{{row.customer}}",
+        "price_id": "{{row.price_id}}",
+        "status": "{{row.status}}",
+        "cancel_at_period_end": "{{row.cancel_at_period_end}}",
+        "metadata": "{{row.metadata}}",
+        "created": "{{row.created}}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/subscriptions/:id",
+      "op": "select",
+      "table": "subscriptions",
+      "where": { "id": "{{params.id}}" },
+      "single": true,
+      "not_found_status": 404,
+      "not_found_body": { "error": { "type": "invalid_request_error", "code": "resource_missing", "message": "No such subscription" } },
+      "response": {
+        "id": "{{row.id}}",
+        "object": "subscription",
+        "customer": "{{row.customer}}",
+        "price_id": "{{row.price_id}}",
+        "status": "{{row.status}}",
+        "cancel_at_period_end": "{{row.cancel_at_period_end}}",
+        "metadata": "{{row.metadata}}",
+        "created": "{{row.created}}"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/subscriptions/:id",
+      "op": "update",
+      "table": "subscriptions",
+      "where": { "id": "{{params.id}}" },
+      "set": {
+        "status": "{{body.status}}",
+        "cancel_at_period_end": "{{body.cancel_at_period_end}}",
+        "price_id": "{{body.price_id}}"
+      },
+      "response": {
+        "id": "{{row.id}}",
+        "object": "subscription",
+        "customer": "{{row.customer}}",
+        "price_id": "{{row.price_id}}",
+        "status": "{{row.status}}",
+        "cancel_at_period_end": "{{row.cancel_at_period_end}}"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/subscriptions/:id",
+      "op": "update",
+      "table": "subscriptions",
+      "where": { "id": "{{params.id}}" },
+      "set": { "status": "canceled", "cancel_at_period_end": false },
+      "response": {
+        "id": "{{row.id}}",
+        "object": "subscription",
+        "customer": "{{row.customer}}",
+        "status": "canceled"
+      }
+    },
+
+    // Checkout & Billing Portal
+    {
+      "method": "POST",
+      "path": "/v1/checkout/sessions",
+      "op": "insert",
+      "table": "checkout_sessions",
+      "status": 200,
+      "values": {
+        "id": "cs_test_{{uuid}}",
+        "customer": "{{body.customer}}",
+        "mode": "{{body.mode}}",
+        "status": "open",
+        "url": "http://127.0.0.1/stripe/checkout/cs_test_{{uuid}}",
+        "success_url": "{{body.success_url}}",
+        "cancel_url": "{{body.cancel_url}}"
+      },
+      "response": {
+        "id": "{{row.id}}",
+        "object": "checkout.session",
+        "customer": "{{row.customer}}",
+        "mode": "{{row.mode}}",
+        "status": "{{row.status}}",
+        "url": "{{row.url}}"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/billing_portal/sessions",
+      "op": "insert",
+      "table": "portal_sessions",
+      "status": 200,
+      "required_fields": ["customer"],
+      "values": {
+        "id": "bps_{{uuid}}",
+        "customer": "{{body.customer}}",
+        "return_url": "{{body.return_url}}",
+        "url": "http://127.0.0.1/stripe/portal/bps_{{uuid}}"
+      },
+      "response": {
+        "id": "{{row.id}}",
+        "object": "billing_portal.session",
+        "customer": "{{row.customer}}",
+        "return_url": "{{row.return_url}}",
+        "url": "{{row.url}}"
+      }
+    }
+  ],
+  "signers": {
+    "webhook": {
+      "format": "stripe",
+      "header": "Stripe-Signature",
+      "secret_env": "RIG_STRIPE_WEBHOOK_SECRET",
+      "default_secret": "whsec_rig_local_secret"
+    }
+  },
+  "faults": {
+    "fail-next-cancel": {
+      "description": "Fail the next DELETE /v1/subscriptions/:id call with a 500 Stripe API error",
+      "match": { "method": "DELETE", "path": "/v1/subscriptions/:id" },
+      "status": 500,
+      "once": true,
+      "body": {
+        "error": {
+          "type": "api_error",
+          "code": "subscription_cancel_failed",
+          "message": "Simulated Stripe cancel failure (fail-next-cancel)"
+        }
+      }
+    }
+  }
+}

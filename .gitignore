@@ -1,0 +1,5 @@
+bin/
+.rig/
+*.out
+*.test
+.DS_Store

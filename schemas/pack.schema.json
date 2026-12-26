@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/butttons/rig/schemas/pack.schema.json",
+  "title": "Rig Simulator Pack (*.jsonc)",
+  "type": "object",
+  "required": ["name", "routes"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
+    "description": { "type": "string" },
+    "base_path": { "type": "string" },
+    "tables": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "columns"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$" },
+          "columns": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$" },
+                "type": { "type": "string", "enum": ["TEXT", "INTEGER", "REAL", "BOOLEAN", "JSON"], "default": "TEXT" },
+                "primary_key": { "type": "boolean" },
+                "default": {}
+              }
+            }
+          },
+          "seed": {
+            "type": "array",
+            "items": { "type": "object" }
+          }
+        }
+      }
+    },
+    "routes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["method", "path", "op"],
+        "additionalProperties": false,
+        "properties": {
+          "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] },
+          "path": { "type": "string", "minLength": 1 },
+          "op": { "type": "string", "enum": ["select", "insert", "update", "delete", "static", "sse"] },
+          "table": { "type": "string" },
+          "where": { "type": "object", "additionalProperties": { "type": "string" } },
+          "values": { "type": "object" },
+          "set": { "type": "object" },
+          "order_by": { "type": "string" },
+          "limit": { "type": "integer", "minimum": 1 },
+          "single": { "type": "boolean" },
+          "not_found_status": { "type": "integer" },
+          "not_found_body": {},
+          "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "response": {},
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "event": { "type": "string" },
+                "id": { "type": "string" },
+                "data": {}
+              }
+            }
+          },
+          "required_fields": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "record_ledger": { "type": "boolean" }
+        }
+      }
+    },
+    "signers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["format", "header"],
+        "additionalProperties": false,
+        "properties": {
+          "format": { "type": "string", "enum": ["hmac-sha256", "stripe", "meta"] },
+          "header": { "type": "string", "minLength": 1 },
+          "secret_env": { "type": "string" },
+          "default_secret": { "type": "string" }
+        }
+      }
+    },
+    "faults": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["status"],
+        "additionalProperties": false,
+        "properties": {
+          "description": { "type": "string" },
+          "match": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "method": { "type": "string" },
+              "path": { "type": "string" }
+            }
+          },
+          "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "body": {},
+          "once": { "type": "boolean" },
+          "count": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

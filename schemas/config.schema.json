@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/butttons/rig/schemas/config.schema.json",
+  "title": "Rig Configuration (rig.jsonc)",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string" },
+    "flows_dir": { "type": "string", "default": "rig/flows" },
+    "concurrency": { "type": "integer", "minimum": 1, "maximum": 128, "default": 8 },
+    "pg_proxy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "listen": { "type": "string", "default": "127.0.0.1:15432" },
+        "upstream": { "type": "string" },
+        "read_cache_ttl": { "type": "string", "default": "60s" },
+        "fresh_marker": { "type": "string", "default": "now() is not null" },
+        "stats_addr": { "type": "string" }
+      }
+    },
+    "sim": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "listen": { "type": "string", "default": "127.0.0.1:18080" },
+        "packs_dir": { "type": "string", "default": "rig/packs" },
+        "enabled_packs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "secrets": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "surfaces": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["base_url"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": { "type": "string", "enum": ["http", "mcp"], "default": "http" },
+          "base_url": { "type": "string", "minLength": 1 },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "health_path": { "type": "string" }
+        }
+      }
+    },
+    "actors": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "plan": { "type": "string" },
+          "role": { "type": "string" },
+          "tenant": { "type": "string" },
+          "token": { "type": "string" },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "vars": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

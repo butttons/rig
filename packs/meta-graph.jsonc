@@ -1,0 +1,256 @@
+{
+  // Declarative Meta Graph API simulator pack (FB pages <-> IG business accounts, OAuth, webhooks, messaging, media)
+  "name": "meta-graph",
+  "description": "Local Meta Graph API v25.0 simulator with FB Pages, linked IG Business Accounts, OAuth exchange, subscribed_apps, menus/ice breakers, posts/stories, outbound messages, X-Hub-Signature-256 signer, and fault recipes.",
+  "tables": [
+    {
+      "name": "pages",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "name", "type": "TEXT" },
+        { "name": "access_token", "type": "TEXT" },
+        { "name": "instagram_business_account", "type": "JSON" },
+        { "name": "subscribed", "type": "BOOLEAN" }
+      ],
+      "seed": [
+        {
+          "id": "page_1001",
+          "name": "Rig Demo Page",
+          "access_token": "EAA_RIG_PAGE_TOKEN_1001",
+          "instagram_business_account": { "id": "ig_9001", "username": "rig_demo_ig" },
+          "subscribed": true
+        }
+      ]
+    },
+    {
+      "name": "messenger_profiles",
+      "columns": [
+        { "name": "page_id", "type": "TEXT", "primary_key": true },
+        { "name": "persistent_menu", "type": "JSON" },
+        { "name": "ice_breakers", "type": "JSON" }
+      ],
+      "seed": [
+        {
+          "page_id": "page_1001",
+          "persistent_menu": [{ "locale": "default", "call_to_actions": [] }],
+          "ice_breakers": [{ "question": "Pricing?", "payload": "PRICING" }]
+        }
+      ]
+    },
+    {
+      "name": "media",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "ig_id", "type": "TEXT" },
+        { "name": "media_type", "type": "TEXT" },
+        { "name": "caption", "type": "TEXT" },
+        { "name": "permalink", "type": "TEXT" },
+        { "name": "timestamp", "type": "TEXT" }
+      ],
+      "seed": [
+        {
+          "id": "media_5001",
+          "ig_id": "ig_9001",
+          "media_type": "IMAGE",
+          "caption": "Launch post",
+          "permalink": "https://instagram.local/p/media_5001",
+          "timestamp": "2026-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "name": "stories",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "ig_id", "type": "TEXT" },
+        { "name": "media_type", "type": "TEXT" },
+        { "name": "timestamp", "type": "TEXT" }
+      ],
+      "seed": [
+        {
+          "id": "story_7001",
+          "ig_id": "ig_9001",
+          "media_type": "VIDEO",
+          "timestamp": "2026-01-01T01:00:00Z"
+        }
+      ]
+    },
+    {
+      "name": "messages",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "page_id", "type": "TEXT" },
+        { "name": "recipient_id", "type": "TEXT" },
+        { "name": "message", "type": "JSON" },
+        { "name": "created_at", "type": "TEXT" }
+      ]
+    }
+  ],
+  "routes": [
+    // OAuth token exchange
+    {
+      "method": "GET",
+      "path": "/v25.0/oauth/access_token",
+      "op": "static",
+      "status": 200,
+      "response": {
+        "access_token": "EAA_RIG_EXCHANGED_{{uuid}}",
+        "token_type": "bearer",
+        "expires_in": 5184000
+      }
+    },
+    // Linked FB Pages & IG Business Accounts
+    {
+      "method": "GET",
+      "path": "/v25.0/me/accounts",
+      "op": "select",
+      "table": "pages",
+      "response": {
+        "data": "{{rows}}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v25.0/:pageId",
+      "op": "select",
+      "table": "pages",
+      "where": { "id": "{{params.pageId}}" },
+      "single": true,
+      "not_found_status": 404,
+      "not_found_body": { "error": { "message": "Unsupported get request", "type": "GraphMethodException", "code": 100 } },
+      "response": {
+        "id": "{{row.id}}",
+        "name": "{{row.name}}",
+        "access_token": "{{row.access_token}}",
+        "instagram_business_account": "{{row.instagram_business_account}}",
+        "subscribed": "{{row.subscribed}}"
+      }
+    },
+    // Webhook app subscription / unsubscription
+    {
+      "method": "POST",
+      "path": "/v25.0/:pageId/subscribed_apps",
+      "op": "update",
+      "table": "pages",
+      "where": { "id": "{{params.pageId}}" },
+      "set": { "subscribed": true },
+      "response": { "success": true }
+    },
+    {
+      "method": "DELETE",
+      "path": "/v25.0/:pageId/subscribed_apps",
+      "op": "update",
+      "table": "pages",
+      "where": { "id": "{{params.pageId}}" },
+      "set": { "subscribed": false },
+      "response": { "success": true }
+    },
+    // Persistent menus & ice breakers
+    {
+      "method": "GET",
+      "path": "/v25.0/:pageId/messenger_profile",
+      "op": "select",
+      "table": "messenger_profiles",
+      "where": { "page_id": "{{params.pageId}}" },
+      "response": { "data": "{{rows}}" }
+    },
+    {
+      "method": "POST",
+      "path": "/v25.0/:pageId/messenger_profile",
+      "op": "update",
+      "table": "messenger_profiles",
+      "where": { "page_id": "{{params.pageId}}" },
+      "set": {
+        "persistent_menu": "{{body.persistent_menu}}",
+        "ice_breakers": "{{body.ice_breakers}}"
+      },
+      "response": { "result": "success" }
+    },
+    // Posts / Media & Stories
+    {
+      "method": "GET",
+      "path": "/v25.0/:igId/media",
+      "op": "select",
+      "table": "media",
+      "where": { "ig_id": "{{params.igId}}" },
+      "response": { "data": "{{rows}}" }
+    },
+    {
+      "method": "GET",
+      "path": "/v25.0/:igId/stories",
+      "op": "select",
+      "table": "stories",
+      "where": { "ig_id": "{{params.igId}}" },
+      "response": { "data": "{{rows}}" }
+    },
+    // Outbound DM / Messages
+    {
+      "method": "POST",
+      "path": "/v25.0/:pageId/messages",
+      "op": "insert",
+      "table": "messages",
+      "status": 200,
+      "values": {
+        "id": "mid.{{uuid}}",
+        "page_id": "{{params.pageId}}",
+        "recipient_id": "{{body.recipient.id}}",
+        "message": "{{body.message}}",
+        "created_at": "{{now}}"
+      },
+      "response": {
+        "recipient_id": "{{row.recipient_id}}",
+        "message_id": "{{row.id}}"
+      }
+    }
+  ],
+  "signers": {
+    "webhook": {
+      "format": "meta",
+      "header": "X-Hub-Signature-256",
+      "secret_env": "RIG_META_APP_SECRET",
+      "default_secret": "rig_meta_app_secret"
+    }
+  },
+  "faults": {
+    "expire-token": {
+      "description": "Simulate expired Meta OAuth token (Graph error code 190)",
+      "status": 401,
+      "body": {
+        "error": {
+          "message": "Error validating access token: Session has expired.",
+          "type": "OAuthException",
+          "code": 190,
+          "error_subcode": 463
+        }
+      }
+    },
+    "rate-limit": {
+      "description": "Simulate Meta Business Use Case rate limit with x-business-use-case-usage header",
+      "status": 429,
+      "headers": {
+        "x-business-use-case-usage": "{\"page_1001\":[{\"type\":\"instagram\",\"call_count\":100,\"total_cputime\":95,\"total_time\":95,\"estimated_time_to_regain_access\":15}]}"
+      },
+      "body": {
+        "error": {
+          "message": "Application request limit reached",
+          "type": "OAuthException",
+          "code": 4,
+          "is_transient": true
+        }
+      }
+    },
+    "invalid-attachment": {
+      "description": "Simulate invalid attachment error on outbound message send",
+      "match": { "method": "POST", "path": "/v25.0/:pageId/messages" },
+      "status": 400,
+      "body": {
+        "error": {
+          "message": "(#100) Invalid attachment URL or unsupported media type",
+          "type": "OAuthException",
+          "code": 100,
+          "error_subcode": 2018008
+        }
+      }
+    }
+  }
+}

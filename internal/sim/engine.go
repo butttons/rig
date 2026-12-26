@@ -1,0 +1,1273 @@
+package sim
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/butttons/rig/internal/config"
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+)
+
+// LedgerEntry records every API request processed by the simulator.
+type LedgerEntry struct {
+	ID      string            `json:"id"`
+	TS      string            `json:"ts"`
+	Pack    string            `json:"pack"`
+	Method  string            `json:"method"`
+	Path    string            `json:"path"`
+	Query   string            `json:"query,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    any               `json:"body,omitempty"`
+	Status  int               `json:"status"`
+	Fault   string            `json:"fault,omitempty"`
+}
+
+type activeFault struct {
+	name      string
+	spec      config.FaultSpec
+	remaining int // -1 means persistent until cleared
+}
+
+type snapshotState struct {
+	tables map[string][]map[string]any // keyed by sqlTableName(pack, table)
+	faults map[string][]activeFault    // keyed by pack name
+	ledger []LedgerEntry
+}
+
+type compiledRoute struct {
+	pack     *config.Pack
+	spec     config.RouteSpec
+	segments []string
+}
+
+// Engine is a generic, stateful, SQLite-backed HTTP/SSE/Webhook simulator.
+type Engine struct {
+	mu        sync.Mutex
+	db        *sql.DB
+	packs     map[string]*config.Pack
+	packOrder []string
+	routes    []compiledRoute
+	colTypes  map[string]map[string]string // sqlTable -> colName -> UPPER type
+	secrets   map[string]string
+	faults    map[string][]activeFault
+	ledger    []LedgerEntry
+	snapshots map[string]*snapshotState
+	snapSeq   int
+	client    *http.Client
+	nowFn     func() time.Time
+}
+
+// NewEngine creates an in-memory SQLite simulator engine loaded with packs.
+func NewEngine(packs []*config.Pack, secrets map[string]string) (*Engine, error) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite :memory:: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	e := &Engine{
+		db:        db,
+		packs:     make(map[string]*config.Pack, len(packs)),
+		colTypes:  make(map[string]map[string]string),
+		secrets:   cloneStringMap(secrets),
+		faults:    make(map[string][]activeFault),
+		snapshots: make(map[string]*snapshotState),
+		client:    &http.Client{Timeout: 5 * time.Second},
+		nowFn:     func() time.Time { return time.Now().UTC() },
+	}
+
+	for _, p := range packs {
+		if err := e.registerPackLocked(p); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	return e, nil
+}
+
+// Close releases the underlying SQLite connection.
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.db != nil {
+		return e.db.Close()
+	}
+	return nil
+}
+
+// Clone creates an independent in-memory Engine copy with the current state (tables, faults, ledger).
+func (e *Engine) Clone() (*Engine, error) {
+	e.mu.Lock()
+	packsList := make([]*config.Pack, 0, len(e.packOrder))
+	for _, name := range e.packOrder {
+		packsList = append(packsList, e.packs[name])
+	}
+	snap, err := e.captureSnapshotLocked()
+	secrets := cloneStringMap(e.secrets)
+	e.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	clone, err := NewEngine(packsList, secrets)
+	if err != nil {
+		return nil, err
+	}
+	clone.mu.Lock()
+	defer clone.mu.Unlock()
+	if err := clone.applySnapshotLocked(snap); err != nil {
+		_ = clone.db.Close()
+		return nil, err
+	}
+	return clone, nil
+}
+
+func sqlTableName(packName, tableName string) string {
+	safePack := strings.ReplaceAll(packName, "-", "_")
+	return fmt.Sprintf("p_%s__%s", safePack, tableName)
+}
+
+func (e *Engine) registerPackLocked(p *config.Pack) error {
+	if _, exists := e.packs[p.Name]; exists {
+		return fmt.Errorf("duplicate pack %q", p.Name)
+	}
+	e.packs[p.Name] = p
+	e.packOrder = append(e.packOrder, p.Name)
+
+	for _, tbl := range p.Tables {
+		tname := sqlTableName(p.Name, tbl.Name)
+		colMap := make(map[string]string, len(tbl.Columns))
+		colsDDL := make([]string, 0, len(tbl.Columns))
+		for _, col := range tbl.Columns {
+			ct := strings.ToUpper(col.Type)
+			if ct == "" {
+				ct = "TEXT"
+			}
+			colMap[col.Name] = ct
+			sqlType := "TEXT"
+			switch ct {
+			case "INTEGER", "BOOLEAN":
+				sqlType = "INTEGER"
+			case "REAL":
+				sqlType = "REAL"
+			}
+			def := fmt.Sprintf(`"%s" %s`, col.Name, sqlType)
+			if col.PrimaryKey {
+				def += " PRIMARY KEY"
+			}
+			colsDDL = append(colsDDL, def)
+		}
+		e.colTypes[tname] = colMap
+		ddl := fmt.Sprintf(`CREATE TABLE "%s" (%s);`, tname, strings.Join(colsDDL, ", "))
+		if _, err := e.db.Exec(ddl); err != nil {
+			return fmt.Errorf("create table %s.%s: %w", p.Name, tbl.Name, err)
+		}
+		if len(tbl.Seed) > 0 {
+			if err := e.insertRowsLocked(p.Name, tbl.Name, tbl.Seed); err != nil {
+				return fmt.Errorf("seed table %s.%s: %w", p.Name, tbl.Name, err)
+			}
+		}
+	}
+
+	for _, r := range p.Routes {
+		fullPath := r.Path
+		if p.BasePath != "" && !strings.HasPrefix(fullPath, p.BasePath) {
+			fullPath = strings.TrimRight(p.BasePath, "/") + "/" + strings.TrimLeft(r.Path, "/")
+		}
+		e.routes = append(e.routes, compiledRoute{
+			pack:     p,
+			spec:     r,
+			segments: splitPath(fullPath),
+		})
+	}
+	return nil
+}
+
+// Reset restores all tables to their initial pack seeds and clears active faults and ledger.
+func (e *Engine) Reset() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	tx, err := e.db.Begin()
+	if err != nil {
+		return err
+	}
+	for _, pname := range e.packOrder {
+		p := e.packs[pname]
+		for _, tbl := range p.Tables {
+			tname := sqlTableName(p.Name, tbl.Name)
+			if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM "%s"`, tname)); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	for _, pname := range e.packOrder {
+		p := e.packs[pname]
+		for _, tbl := range p.Tables {
+			if len(tbl.Seed) > 0 {
+				if err := e.insertRowsLocked(p.Name, tbl.Name, tbl.Seed); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	e.faults = make(map[string][]activeFault)
+	e.ledger = nil
+	return nil
+}
+
+// Snapshot captures all table data, active faults, and ledger into memory and returns a snapshot ID.
+func (e *Engine) Snapshot() (string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	snap, err := e.captureSnapshotLocked()
+	if err != nil {
+		return "", err
+	}
+	e.snapSeq++
+	id := fmt.Sprintf("snap_%d", e.snapSeq)
+	e.snapshots[id] = snap
+	return id, nil
+}
+
+// Restore restores a previously captured snapshot ID.
+func (e *Engine) Restore(id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	snap, ok := e.snapshots[id]
+	if !ok {
+		return fmt.Errorf("unknown snapshot %q", id)
+	}
+	return e.applySnapshotLocked(snap)
+}
+
+// Seed inserts or replaces rows into a pack table.
+func (e *Engine) Seed(packName, tableName string, rows []map[string]any) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.packs[packName]; !ok {
+		return fmt.Errorf("unknown pack %q", packName)
+	}
+	return e.insertRowsLocked(packName, tableName, rows)
+}
+
+// SetFault activates a named fault on a pack, or clears all faults on that pack when clear=true.
+func (e *Engine) SetFault(packName, faultName string, clear bool, count int) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p, ok := e.packs[packName]
+	if !ok {
+		return fmt.Errorf("unknown pack %q", packName)
+	}
+	if clear {
+		delete(e.faults, packName)
+		return nil
+	}
+	spec, ok := p.Faults[faultName]
+	if !ok {
+		return fmt.Errorf("unknown fault %q in pack %q", faultName, packName)
+	}
+	rem := -1
+	if count > 0 {
+		rem = count
+	} else if spec.Count > 0 {
+		rem = spec.Count
+	} else if spec.Once {
+		rem = 1
+	}
+	e.faults[packName] = append(e.faults[packName], activeFault{
+		name:      faultName,
+		spec:      spec,
+		remaining: rem,
+	})
+	return nil
+}
+
+// Ledger returns recorded outbound calls, optionally filtered by pack, method, and path substring.
+func (e *Engine) Ledger(packFilter, methodFilter, pathContains string) []LedgerEntry {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]LedgerEntry, 0, len(e.ledger))
+	for _, entry := range e.ledger {
+		if packFilter != "" && entry.Pack != packFilter {
+			continue
+		}
+		if methodFilter != "" && !strings.EqualFold(entry.Method, methodFilter) {
+			continue
+		}
+		if pathContains != "" && !strings.Contains(entry.Path, pathContains) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// TriggerWebhook signs payload using packName's signer and POSTs to target (must be loopback).
+func (e *Engine) TriggerWebhook(ctx context.Context, packName, signerName, target string, payload any, extraHeaders map[string]string) (int, []byte, string, string, error) {
+	u, err := url.Parse(target)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return 0, nil, "", "", fmt.Errorf("invalid webhook target %q", target)
+	}
+	host := u.Hostname()
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return 0, nil, "", "", fmt.Errorf("Law #1 violation: webhook target %q must be loopback (127.0.0.1, localhost, or ::1)", target)
+	}
+
+	e.mu.Lock()
+	p, ok := e.packs[packName]
+	secretOverride := e.secrets[packName]
+	now := e.nowFn()
+	e.mu.Unlock()
+	if !ok {
+		return 0, nil, "", "", fmt.Errorf("unknown pack %q", packName)
+	}
+
+	var bodyBytes []byte
+	switch v := payload.(type) {
+	case string:
+		bodyBytes = []byte(v)
+	case []byte:
+		bodyBytes = v
+	default:
+		bodyBytes, err = json.Marshal(payload)
+		if err != nil {
+			return 0, nil, "", "", err
+		}
+	}
+
+	if signerName == "" {
+		signerName = "webhook"
+	}
+	var sigHeader, sigValue string
+	if spec, ok := p.Signers[signerName]; ok {
+		sigHeader, sigValue, err = Sign(spec, bodyBytes, secretOverride, now)
+		if err != nil {
+			return 0, nil, "", "", err
+		}
+	} else if len(p.Signers) > 0 {
+		return 0, nil, "", "", fmt.Errorf("unknown signer %q in pack %q", signerName, packName)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return 0, nil, "", "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+	if sigHeader != "" {
+		req.Header.Set(sigHeader, sigValue)
+	}
+
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return 0, nil, sigHeader, sigValue, err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, respBody, sigHeader, sigValue, nil
+}
+
+// Probe executes a single request directly against packName in-process without opening a socket.
+func (e *Engine) Probe(packName, method, reqPath string, body []byte, headers map[string]string) (int, http.Header, []byte, error) {
+	if !strings.HasPrefix(reqPath, "/") {
+		reqPath = "/" + reqPath
+	}
+	target := "/" + packName + reqPath
+	req := httptest.NewRequest(strings.ToUpper(method), target, bytes.NewReader(body))
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	if len(body) > 0 && req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	return rec.Code, rec.Header(), rec.Body.Bytes(), nil
+}
+
+// ServeHTTP handles both /_sim/* control plane endpoints and simulated pack routes.
+func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/_sim/") {
+		e.handleControl(w, r)
+		return
+	}
+	e.handlePackRequest(w, r)
+}
+
+func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/_sim/reset":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+			return
+		}
+		if err := e.Reset(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"reset": true})
+
+	case "/_sim/snapshot":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+			return
+		}
+		id, err := e.Snapshot()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"snapshot_id": id})
+
+	case "/_sim/restore":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+			return
+		}
+		var req struct {
+			SnapshotID string `json:"snapshot_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := e.Restore(req.SnapshotID); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"restored": req.SnapshotID})
+
+	case "/_sim/seed":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+			return
+		}
+		var req struct {
+			Pack  string           `json:"pack"`
+			Table string           `json:"table"`
+			Rows  []map[string]any `json:"rows"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := e.Seed(req.Pack, req.Table, req.Rows); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"seeded": len(req.Rows), "pack": req.Pack, "table": req.Table})
+
+	case "/_sim/fault":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+			return
+		}
+		var req struct {
+			Pack  string `json:"pack"`
+			Fault string `json:"fault"`
+			Clear bool   `json:"clear"`
+			Count int    `json:"count"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := e.SetFault(req.Pack, req.Fault, req.Clear, req.Count); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pack": req.Pack, "fault": req.Fault, "cleared": req.Clear})
+
+	case "/_sim/webhook":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+			return
+		}
+		var req struct {
+			Pack    string            `json:"pack"`
+			Signer  string            `json:"signer"`
+			Target  string            `json:"target"`
+			Payload any               `json:"payload"`
+			Headers map[string]string `json:"headers"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		status, body, sigHdr, sigVal, err := e.TriggerWebhook(r.Context(), req.Pack, req.Signer, req.Target, req.Payload, req.Headers)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":           status,
+			"signature_header": sigHdr,
+			"signature":        sigVal,
+			"response_body":    string(body),
+		})
+
+	case "/_sim/ledger":
+		q := r.URL.Query()
+		entries := e.Ledger(q.Get("pack"), q.Get("method"), q.Get("path"))
+		writeJSON(w, http.StatusOK, map[string]any{"count": len(entries), "entries": entries})
+
+	case "/_sim/packs":
+		e.mu.Lock()
+		type packSummary struct {
+			Name        string   `json:"name"`
+			Description string   `json:"description,omitempty"`
+			Routes      int      `json:"routes"`
+			Tables      int      `json:"tables"`
+			Faults      []string `json:"faults,omitempty"`
+		}
+		out := make([]packSummary, 0, len(e.packOrder))
+		for _, name := range e.packOrder {
+			p := e.packs[name]
+			var fnames []string
+			for fn := range p.Faults {
+				fnames = append(fnames, fn)
+			}
+			sort.Strings(fnames)
+			out = append(out, packSummary{
+				Name:        p.Name,
+				Description: p.Description,
+				Routes:      len(p.Routes),
+				Tables:      len(p.Tables),
+				Faults:      fnames,
+			})
+		}
+		e.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"packs": out})
+
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown /_sim endpoint"})
+	}
+}
+
+func (e *Engine) handlePackRequest(w http.ResponseWriter, r *http.Request) {
+	rawBody, _ := io.ReadAll(r.Body)
+	parsedBody := parseRequestBody(r.Header.Get("Content-Type"), rawBody)
+
+	reqHeaders := make(map[string]string, len(r.Header))
+	for k, vals := range r.Header {
+		if len(vals) > 0 {
+			reqHeaders[strings.ToLower(k)] = vals[0]
+		}
+	}
+	queryMap := make(map[string]string, len(r.URL.Query()))
+	for k, vals := range r.URL.Query() {
+		if len(vals) > 0 {
+			queryMap[k] = vals[0]
+		}
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	packHint := r.Header.Get("X-Rig-Pack")
+	reqPath := r.URL.Path
+	// Support /<packName>/<routePath> prefix.
+	segs := splitPath(reqPath)
+	if packHint == "" && len(segs) > 0 {
+		if _, ok := e.packs[segs[0]]; ok {
+			packHint = segs[0]
+			reqPath = "/" + strings.Join(segs[1:], "/")
+		}
+	}
+
+	// Match route.
+	var matched *compiledRoute
+	var params map[string]string
+	reqSegs := splitPath(reqPath)
+	for i := range e.routes {
+		rt := &e.routes[i]
+		if packHint != "" && rt.pack.Name != packHint {
+			continue
+		}
+		if !strings.EqualFold(rt.spec.Method, r.Method) {
+			continue
+		}
+		if p, ok := matchSegments(rt.segments, reqSegs); ok {
+			matched = rt
+			params = p
+			break
+		}
+	}
+
+	if matched == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error":  fmt.Sprintf("no simulator route matched %s %s", r.Method, r.URL.Path),
+			"hint":   "inspect loaded packs via GET /_sim/packs or run `rig sim probe <pack> <METHOD> <path>`",
+			"pack":   packHint,
+			"method": r.Method,
+			"path":   reqPath,
+		})
+		return
+	}
+
+	// Check active faults for this pack.
+	if f, ok := e.consumeMatchingFaultLocked(matched.pack.Name, r.Method, reqSegs); ok {
+		for k, v := range f.spec.Headers {
+			w.Header().Set(k, v)
+		}
+		status := f.spec.Status
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		e.recordLedgerLocked(LedgerEntry{
+			ID:      "req_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+			TS:      e.nowFn().Format(time.RFC3339Nano),
+			Pack:    matched.pack.Name,
+			Method:  r.Method,
+			Path:    reqPath,
+			Query:   r.URL.RawQuery,
+			Headers: reqHeaders,
+			Body:    parsedBody,
+			Status:  status,
+			Fault:   f.name,
+		})
+		writeJSON(w, status, f.spec.Body)
+		return
+	}
+
+	ctx := &EvalContext{
+		Params:  params,
+		Query:   queryMap,
+		Headers: reqHeaders,
+		Body:    parsedBody,
+		Now:     e.nowFn(),
+	}
+
+	status, respHeaders, respPayload, sseEvents, err := e.executeRouteLocked(matched, ctx)
+	if err != nil {
+		status = http.StatusBadRequest
+		respPayload = map[string]any{"error": err.Error()}
+	}
+
+	if matched.spec.RecordLedger == nil || *matched.spec.RecordLedger {
+		e.recordLedgerLocked(LedgerEntry{
+			ID:      "req_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+			TS:      e.nowFn().Format(time.RFC3339Nano),
+			Pack:    matched.pack.Name,
+			Method:  r.Method,
+			Path:    reqPath,
+			Query:   r.URL.RawQuery,
+			Headers: reqHeaders,
+			Body:    parsedBody,
+			Status:  status,
+		})
+	}
+
+	for k, v := range respHeaders {
+		w.Header().Set(k, v)
+	}
+
+	if matched.spec.Op == "sse" && err == nil {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(status)
+		for _, ev := range sseEvents {
+			if ev.Event != "" {
+				fmt.Fprintf(w, "event: %s\n", ev.Event)
+			}
+			if ev.ID != "" {
+				fmt.Fprintf(w, "id: %s\n", ev.ID)
+			}
+			b, _ := json.Marshal(ev.Data)
+			fmt.Fprintf(w, "data: %s\n\n", string(b))
+		}
+		return
+	}
+
+	writeJSON(w, status, respPayload)
+}
+
+func (e *Engine) executeRouteLocked(rt *compiledRoute, ctx *EvalContext) (int, map[string]string, any, []config.SSEEventSpec, error) {
+	spec := rt.spec
+	respHeaders := make(map[string]string, len(spec.Headers))
+	for k, v := range spec.Headers {
+		if ev, ok := EvalValue(v, ctx); ok && ev != nil {
+			respHeaders[k] = stringify(ev)
+		}
+	}
+
+	// Validate required fields on body if specified.
+	for _, field := range spec.RequiredFields {
+		val, ok := lookupNested(ctx.Body, strings.Split(field, "."))
+		if !ok || val == nil || val == "" {
+			return http.StatusBadRequest, respHeaders, map[string]any{
+				"error": map[string]any{
+					"type":    "invalid_request_error",
+					"message": fmt.Sprintf("missing required field %q", field),
+				},
+			}, nil, nil
+		}
+	}
+
+	switch spec.Op {
+	case "static":
+		status := spec.Status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		body, _ := EvalValue(spec.Response, ctx)
+		return status, respHeaders, body, nil, nil
+
+	case "sse":
+		status := spec.Status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		events := make([]config.SSEEventSpec, 0, len(spec.Events))
+		for _, ev := range spec.Events {
+			data, _ := EvalValue(ev.Data, ctx)
+			evName := ev.Event
+			if v, ok := EvalValue(ev.Event, ctx); ok && v != nil {
+				evName = stringify(v)
+			}
+			evID := ev.ID
+			if v, ok := EvalValue(ev.ID, ctx); ok && v != nil {
+				evID = stringify(v)
+			}
+			events = append(events, config.SSEEventSpec{Event: evName, ID: evID, Data: data})
+		}
+		return status, respHeaders, nil, events, nil
+
+	case "select":
+		rows, err := e.selectRowsLocked(rt.pack.Name, spec.Table, spec.Where, spec.OrderBy, spec.Limit, ctx)
+		if err != nil {
+			return http.StatusInternalServerError, respHeaders, nil, nil, err
+		}
+		if spec.Single {
+			if len(rows) == 0 {
+				nfStatus := spec.NotFoundStatus
+				if nfStatus == 0 {
+					nfStatus = http.StatusNotFound
+				}
+				nfBody := spec.NotFoundBody
+				if nfBody == nil {
+					nfBody = map[string]any{"error": "not found"}
+				}
+				return nfStatus, respHeaders, nfBody, nil, nil
+			}
+			ctx.Row = rows[0]
+			ctx.Rows = rows
+		} else {
+			ctx.Rows = rows
+		}
+		status := spec.Status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if spec.Response != nil {
+			body, _ := EvalValue(spec.Response, ctx)
+			return status, respHeaders, body, nil, nil
+		}
+		if spec.Single {
+			return status, respHeaders, ctx.Row, nil, nil
+		}
+		return status, respHeaders, map[string]any{"data": rows}, nil, nil
+
+	case "insert":
+		row := make(map[string]any, len(spec.Values))
+		for col, tmpl := range spec.Values {
+			val, ok := EvalValue(tmpl, ctx)
+			if ok {
+				row[col] = val
+			}
+		}
+		if err := e.insertRowsLocked(rt.pack.Name, spec.Table, []map[string]any{row}); err != nil {
+			return http.StatusInternalServerError, respHeaders, nil, nil, err
+		}
+		ctx.Row = row
+		status := spec.Status
+		if status == 0 {
+			status = http.StatusCreated
+		}
+		if spec.Response != nil {
+			body, _ := EvalValue(spec.Response, ctx)
+			return status, respHeaders, body, nil, nil
+		}
+		return status, respHeaders, row, nil, nil
+
+	case "update":
+		updated, err := e.updateRowsLocked(rt.pack.Name, spec.Table, spec.Where, spec.Set, ctx)
+		if err != nil {
+			return http.StatusInternalServerError, respHeaders, nil, nil, err
+		}
+		if len(updated) == 0 {
+			nfStatus := spec.NotFoundStatus
+			if nfStatus == 0 {
+				nfStatus = http.StatusNotFound
+			}
+			nfBody := spec.NotFoundBody
+			if nfBody == nil {
+				nfBody = map[string]any{"error": "not found"}
+			}
+			return nfStatus, respHeaders, nfBody, nil, nil
+		}
+		ctx.Row = updated[0]
+		ctx.Rows = updated
+		status := spec.Status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if spec.Response != nil {
+			body, _ := EvalValue(spec.Response, ctx)
+			return status, respHeaders, body, nil, nil
+		}
+		return status, respHeaders, ctx.Row, nil, nil
+
+	case "delete":
+		affected, err := e.deleteRowsLocked(rt.pack.Name, spec.Table, spec.Where, ctx)
+		if err != nil {
+			return http.StatusInternalServerError, respHeaders, nil, nil, err
+		}
+		if spec.Single && affected == 0 {
+			nfStatus := spec.NotFoundStatus
+			if nfStatus == 0 {
+				nfStatus = http.StatusNotFound
+			}
+			nfBody := spec.NotFoundBody
+			if nfBody == nil {
+				nfBody = map[string]any{"error": "not found"}
+			}
+			return nfStatus, respHeaders, nfBody, nil, nil
+		}
+		status := spec.Status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if spec.Response != nil {
+			body, _ := EvalValue(spec.Response, ctx)
+			return status, respHeaders, body, nil, nil
+		}
+		return status, respHeaders, map[string]any{"deleted": true, "affected": affected}, nil, nil
+	}
+
+	return http.StatusInternalServerError, respHeaders, nil, nil, fmt.Errorf("unsupported op %q", spec.Op)
+}
+
+func (e *Engine) insertRowsLocked(packName, tableName string, rows []map[string]any) error {
+	tname := sqlTableName(packName, tableName)
+	colTypes, ok := e.colTypes[tname]
+	if !ok {
+		return fmt.Errorf("unknown table %s.%s", packName, tableName)
+	}
+	for _, row := range rows {
+		cols := make([]string, 0, len(row))
+		for c := range row {
+			if _, valid := colTypes[c]; valid {
+				cols = append(cols, c)
+			}
+		}
+		sort.Strings(cols)
+		if len(cols) == 0 {
+			continue
+		}
+		quoted := make([]string, len(cols))
+		placeholders := make([]string, len(cols))
+		args := make([]any, len(cols))
+		for i, c := range cols {
+			quoted[i] = `"` + c + `"`
+			placeholders[i] = "?"
+			args[i] = encodeSQLValue(colTypes[c], row[c])
+		}
+		q := fmt.Sprintf(`INSERT OR REPLACE INTO "%s" (%s) VALUES (%s)`, tname, strings.Join(quoted, ", "), strings.Join(placeholders, ", "))
+		if _, err := e.db.Exec(q, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) selectRowsLocked(packName, tableName string, where map[string]string, orderBy string, limit int, ctx *EvalContext) ([]map[string]any, error) {
+	tname := sqlTableName(packName, tableName)
+	colTypes, ok := e.colTypes[tname]
+	if !ok {
+		return nil, fmt.Errorf("unknown table %s.%s", packName, tableName)
+	}
+	clauses, args := buildWhere(where, colTypes, ctx)
+	q := fmt.Sprintf(`SELECT * FROM "%s"`, tname)
+	if len(clauses) > 0 {
+		q += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	if orderBy != "" {
+		q += " ORDER BY " + orderBy
+	}
+	if limit > 0 {
+		q += fmt.Sprintf(" LIMIT %d", limit)
+	}
+	return e.queryRowsLocked(q, args, colTypes)
+}
+
+func (e *Engine) updateRowsLocked(packName, tableName string, where map[string]string, set map[string]any, ctx *EvalContext) ([]map[string]any, error) {
+	tname := sqlTableName(packName, tableName)
+	colTypes, ok := e.colTypes[tname]
+	if !ok {
+		return nil, fmt.Errorf("unknown table %s.%s", packName, tableName)
+	}
+	var setClauses []string
+	var args []any
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, col := range keys {
+		ct, valid := colTypes[col]
+		if !valid {
+			continue
+		}
+		val, present := EvalValue(set[col], ctx)
+		if !present || val == nil {
+			continue
+		}
+		setClauses = append(setClauses, fmt.Sprintf(`"%s" = ?`, col))
+		args = append(args, encodeSQLValue(ct, val))
+	}
+	whereClauses, whereArgs := buildWhere(where, colTypes, ctx)
+	if len(setClauses) > 0 {
+		q := fmt.Sprintf(`UPDATE "%s" SET %s`, tname, strings.Join(setClauses, ", "))
+		if len(whereClauses) > 0 {
+			q += " WHERE " + strings.Join(whereClauses, " AND ")
+		}
+		allArgs := append(args, whereArgs...)
+		res, err := e.db.Exec(q, allArgs...)
+		if err != nil {
+			return nil, err
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			return nil, nil
+		}
+	}
+	return e.selectRowsLocked(packName, tableName, where, "", 0, ctx)
+}
+
+func (e *Engine) deleteRowsLocked(packName, tableName string, where map[string]string, ctx *EvalContext) (int64, error) {
+	tname := sqlTableName(packName, tableName)
+	colTypes, ok := e.colTypes[tname]
+	if !ok {
+		return 0, fmt.Errorf("unknown table %s.%s", packName, tableName)
+	}
+	clauses, args := buildWhere(where, colTypes, ctx)
+	q := fmt.Sprintf(`DELETE FROM "%s"`, tname)
+	if len(clauses) > 0 {
+		q += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	res, err := e.db.Exec(q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (e *Engine) queryRowsLocked(q string, args []any, colTypes map[string]string) ([]map[string]any, error) {
+	rows, err := e.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0)
+	for rows.Next() {
+		dest := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range dest {
+			ptrs[i] = &dest[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		rec := make(map[string]any, len(cols))
+		for i, c := range cols {
+			rec[c] = decodeSQLValue(colTypes[c], dest[i])
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (e *Engine) captureSnapshotLocked() (*snapshotState, error) {
+	snap := &snapshotState{
+		tables: make(map[string][]map[string]any, len(e.colTypes)),
+		faults: make(map[string][]activeFault, len(e.faults)),
+		ledger: append([]LedgerEntry(nil), e.ledger...),
+	}
+	for tname, colTypes := range e.colTypes {
+		rows, err := e.queryRowsLocked(fmt.Sprintf(`SELECT * FROM "%s"`, tname), nil, colTypes)
+		if err != nil {
+			return nil, err
+		}
+		snap.tables[tname] = rows
+	}
+	for k, fl := range e.faults {
+		snap.faults[k] = append([]activeFault(nil), fl...)
+	}
+	return snap, nil
+}
+
+func (e *Engine) applySnapshotLocked(snap *snapshotState) error {
+	tx, err := e.db.Begin()
+	if err != nil {
+		return err
+	}
+	for tname, colTypes := range e.colTypes {
+		if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM "%s"`, tname)); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		for _, row := range snap.tables[tname] {
+			cols := make([]string, 0, len(row))
+			for c := range row {
+				if _, ok := colTypes[c]; ok {
+					cols = append(cols, c)
+				}
+			}
+			sort.Strings(cols)
+			if len(cols) == 0 {
+				continue
+			}
+			quoted := make([]string, len(cols))
+			placeholders := make([]string, len(cols))
+			args := make([]any, len(cols))
+			for i, c := range cols {
+				quoted[i] = `"` + c + `"`
+				placeholders[i] = "?"
+				args[i] = encodeSQLValue(colTypes[c], row[c])
+			}
+			q := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`, tname, strings.Join(quoted, ", "), strings.Join(placeholders, ", "))
+			if _, err := tx.Exec(q, args...); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	e.faults = make(map[string][]activeFault, len(snap.faults))
+	for k, fl := range snap.faults {
+		e.faults[k] = append([]activeFault(nil), fl...)
+	}
+	e.ledger = append([]LedgerEntry(nil), snap.ledger...)
+	return nil
+}
+
+func (e *Engine) consumeMatchingFaultLocked(packName, method string, reqSegs []string) (activeFault, bool) {
+	list := e.faults[packName]
+	for i := range list {
+		f := list[i]
+		if f.spec.Match.Method != "" && !strings.EqualFold(f.spec.Match.Method, method) {
+			continue
+		}
+		if f.spec.Match.Path != "" {
+			if _, ok := matchSegments(splitPath(f.spec.Match.Path), reqSegs); !ok {
+				continue
+			}
+		}
+		if f.remaining > 0 {
+			list[i].remaining--
+			if list[i].remaining == 0 {
+				e.faults[packName] = append(list[:i], list[i+1:]...)
+			}
+		}
+		return f, true
+	}
+	return activeFault{}, false
+}
+
+func (e *Engine) recordLedgerLocked(entry LedgerEntry) {
+	e.ledger = append(e.ledger, entry)
+}
+
+func buildWhere(where map[string]string, colTypes map[string]string, ctx *EvalContext) ([]string, []any) {
+	if len(where) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(where))
+	for k := range where {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var clauses []string
+	var args []any
+	for _, col := range keys {
+		ct, ok := colTypes[col]
+		if !ok {
+			continue
+		}
+		val, present := EvalValue(where[col], ctx)
+		if !present || val == nil || val == "" {
+			continue
+		}
+		clauses = append(clauses, fmt.Sprintf(`"%s" = ?`, col))
+		args = append(args, encodeSQLValue(ct, val))
+	}
+	return clauses, args
+}
+
+func encodeSQLValue(colType string, v any) any {
+	if v == nil {
+		return nil
+	}
+	switch colType {
+	case "JSON":
+		b, _ := json.Marshal(v)
+		return string(b)
+	case "BOOLEAN":
+		switch b := v.(type) {
+		case bool:
+			if b {
+				return 1
+			}
+			return 0
+		case string:
+			if strings.EqualFold(b, "true") || b == "1" {
+				return 1
+			}
+			return 0
+		}
+		return v
+	default:
+		return v
+	}
+}
+
+func decodeSQLValue(colType string, v any) any {
+	if v == nil {
+		return nil
+	}
+	switch colType {
+	case "JSON":
+		var s string
+		switch t := v.(type) {
+		case string:
+			s = t
+		case []byte:
+			s = string(t)
+		default:
+			return v
+		}
+		if s == "" {
+			return nil
+		}
+		var out any
+		if err := json.Unmarshal([]byte(s), &out); err == nil {
+			return out
+		}
+		return s
+	case "BOOLEAN":
+		switch t := v.(type) {
+		case int64:
+			return t != 0
+		case int:
+			return t != 0
+		case bool:
+			return t
+		}
+	}
+	if b, ok := v.([]byte); ok {
+		return string(b)
+	}
+	return v
+}
+
+func parseRequestBody(contentType string, raw []byte) map[string]any {
+	out := map[string]any{}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return out
+	}
+	if strings.Contains(strings.ToLower(contentType), "application/x-www-form-urlencoded") {
+		vals, err := url.ParseQuery(string(raw))
+		if err == nil {
+			for k, v := range vals {
+				if len(v) > 0 {
+					out[k] = v[0]
+				}
+			}
+			return out
+		}
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err == nil && m != nil {
+		return m
+	}
+	out["_raw"] = string(raw)
+	return out
+}
+
+func splitPath(p string) []string {
+	trimmed := strings.Trim(p, "/")
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "/")
+}
+
+func matchSegments(pattern, actual []string) (map[string]string, bool) {
+	if len(pattern) != len(actual) {
+		return nil, false
+	}
+	params := map[string]string{}
+	for i := range pattern {
+		pat := pattern[i]
+		if strings.HasPrefix(pat, ":") {
+			params[pat[1:]] = actual[i]
+			continue
+		}
+		if pat == "*" {
+			continue
+		}
+		if pat != actual[i] {
+			return nil, false
+		}
+	}
+	return params, true
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if payload == nil {
+		_, _ = w.Write([]byte("{}"))
+		return
+	}
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return map[string]string{}
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}

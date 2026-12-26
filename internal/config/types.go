@@ -1,0 +1,346 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/butttons/rig/internal/jsonc"
+)
+
+// Config represents rig.jsonc.
+type Config struct {
+	Schema      string                   `json:"$schema,omitempty"`
+	Name        string                   `json:"name,omitempty"`
+	Version     string                   `json:"version,omitempty"`
+	FlowsDir    string                   `json:"flows_dir,omitempty"`
+	Concurrency int                      `json:"concurrency,omitempty"`
+	PgProxy     *PgProxyConfig           `json:"pg_proxy,omitempty"`
+	Sim         *SimConfig               `json:"sim,omitempty"`
+	Surfaces    map[string]SurfaceConfig `json:"surfaces,omitempty"`
+	Actors      map[string]ActorConfig   `json:"actors,omitempty"`
+}
+
+// PgProxyConfig configures the wire-level Postgres caching proxy.
+type PgProxyConfig struct {
+	Enabled      bool   `json:"enabled,omitempty"`
+	Listen       string `json:"listen,omitempty"`
+	Upstream     string `json:"upstream,omitempty"`
+	ReadCacheTTL string `json:"read_cache_ttl,omitempty"`
+	FreshMarker  string `json:"fresh_marker,omitempty"`
+	StatsAddr    string `json:"stats_addr,omitempty"`
+}
+
+// ParsedTTL parses ReadCacheTTL, defaulting to 60s when empty.
+func (p *PgProxyConfig) ParsedTTL() (time.Duration, error) {
+	if p == nil || strings.TrimSpace(p.ReadCacheTTL) == "" {
+		return 60 * time.Second, nil
+	}
+	return time.ParseDuration(p.ReadCacheTTL)
+}
+
+// SimConfig configures the local API/Webhook simulator.
+type SimConfig struct {
+	Listen       string            `json:"listen,omitempty"`
+	PacksDir     string            `json:"packs_dir,omitempty"`
+	EnabledPacks []string          `json:"enabled_packs,omitempty"`
+	Secrets      map[string]string `json:"secrets,omitempty"`
+}
+
+// SurfaceConfig describes a local target surface (HTTP API or MCP JSON-RPC endpoint).
+type SurfaceConfig struct {
+	Kind       string            `json:"kind,omitempty"`
+	BaseURL    string            `json:"base_url"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	HealthPath string            `json:"health_path,omitempty"`
+}
+
+// ActorConfig describes a matrix actor (plan x role x tenant).
+type ActorConfig struct {
+	Plan    string            `json:"plan,omitempty"`
+	Role    string            `json:"role,omitempty"`
+	Tenant  string            `json:"tenant,omitempty"`
+	Token   string            `json:"token,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Vars    map[string]string `json:"vars,omitempty"`
+}
+
+// Pack represents a declarative *.jsonc simulator pack.
+type Pack struct {
+	Schema      string                `json:"$schema,omitempty"`
+	Name        string                `json:"name"`
+	Description string                `json:"description,omitempty"`
+	BasePath    string                `json:"base_path,omitempty"`
+	Tables      []TableSpec           `json:"tables,omitempty"`
+	Routes      []RouteSpec           `json:"routes"`
+	Signers     map[string]SignerSpec `json:"signers,omitempty"`
+	Faults      map[string]FaultSpec  `json:"faults,omitempty"`
+}
+
+// TableSpec defines an in-memory SQLite table for a pack.
+type TableSpec struct {
+	Name    string           `json:"name"`
+	Columns []ColumnSpec     `json:"columns"`
+	Seed    []map[string]any `json:"seed,omitempty"`
+}
+
+// ColumnSpec defines a column in a pack table.
+type ColumnSpec struct {
+	Name       string `json:"name"`
+	Type       string `json:"type,omitempty"`
+	PrimaryKey bool   `json:"primary_key,omitempty"`
+	Default    any    `json:"default,omitempty"`
+}
+
+// RouteSpec defines one simulated HTTP/SSE route.
+type RouteSpec struct {
+	Method         string            `json:"method"`
+	Path           string            `json:"path"`
+	Op             string            `json:"op"`
+	Table          string            `json:"table,omitempty"`
+	Where          map[string]string `json:"where,omitempty"`
+	Values         map[string]any    `json:"values,omitempty"`
+	Set            map[string]any    `json:"set,omitempty"`
+	OrderBy        string            `json:"order_by,omitempty"`
+	Limit          int               `json:"limit,omitempty"`
+	Single         bool              `json:"single,omitempty"`
+	NotFoundStatus int               `json:"not_found_status,omitempty"`
+	NotFoundBody   any               `json:"not_found_body,omitempty"`
+	Status         int               `json:"status,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Response       any               `json:"response,omitempty"`
+	Events         []SSEEventSpec    `json:"events,omitempty"`
+	RequiredFields []string          `json:"required_fields,omitempty"`
+	RecordLedger   *bool             `json:"record_ledger,omitempty"`
+}
+
+// SSEEventSpec defines a single Server-Sent Event emitted by an sse route.
+type SSEEventSpec struct {
+	Event string `json:"event,omitempty"`
+	ID    string `json:"id,omitempty"`
+	Data  any    `json:"data,omitempty"`
+}
+
+// SignerSpec defines a webhook signature format.
+type SignerSpec struct {
+	Format        string `json:"format"`
+	Header        string `json:"header"`
+	SecretEnv     string `json:"secret_env,omitempty"`
+	DefaultSecret string `json:"default_secret,omitempty"`
+}
+
+// FaultSpec defines a named fault injection recipe.
+type FaultSpec struct {
+	Description string            `json:"description,omitempty"`
+	Match       FaultMatch        `json:"match,omitempty"`
+	Status      int               `json:"status"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Body        any               `json:"body,omitempty"`
+	Once        bool              `json:"once,omitempty"`
+	Count       int               `json:"count,omitempty"`
+}
+
+// FaultMatch scopes a fault to a specific method and/or path pattern.
+type FaultMatch struct {
+	Method string `json:"method,omitempty"`
+	Path   string `json:"path,omitempty"`
+}
+
+// Flow represents a verification flow (*.jsonc).
+type Flow struct {
+	Schema      string     `json:"$schema,omitempty"`
+	ID          string     `json:"id"`
+	Name        string     `json:"name,omitempty"`
+	Description string     `json:"description,omitempty"`
+	Actors      []string   `json:"actors,omitempty"`
+	Tags        []string   `json:"tags,omitempty"`
+	Steps       []StepSpec `json:"steps"`
+}
+
+// StepSpec defines one step in a flow.
+type StepSpec struct {
+	Name      string            `json:"name,omitempty"`
+	Kind      string            `json:"kind"`
+	Pack      string            `json:"pack,omitempty"`
+	Table     string            `json:"table,omitempty"`
+	Rows      []map[string]any  `json:"rows,omitempty"`
+	Fault     string            `json:"fault,omitempty"`
+	Clear     bool              `json:"clear,omitempty"`
+	Signer    string            `json:"signer,omitempty"`
+	Target    string            `json:"target,omitempty"`
+	Payload   any               `json:"payload,omitempty"`
+	Surface   string            `json:"surface,omitempty"`
+	Method    string            `json:"method,omitempty"`
+	Path      string            `json:"path,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Body      any               `json:"body,omitempty"`
+	Tool      string            `json:"tool,omitempty"`
+	Arguments map[string]any    `json:"arguments,omitempty"`
+	Left      *ParitySide       `json:"left,omitempty"`
+	Right     *ParitySide       `json:"right,omitempty"`
+	Expect    *ExpectSpec       `json:"expect,omitempty"`
+}
+
+// ParitySide defines one side of a parity check (HTTP or MCP).
+type ParitySide struct {
+	Surface   string            `json:"surface"`
+	Kind      string            `json:"kind,omitempty"` // http or mcp (defaults to surface kind)
+	Method    string            `json:"method,omitempty"`
+	Path      string            `json:"path,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Body      any               `json:"body,omitempty"`
+	Tool      string            `json:"tool,omitempty"`
+	Arguments map[string]any    `json:"arguments,omitempty"`
+}
+
+// ExpectSpec defines assertions for a step.
+type ExpectSpec struct {
+	Status     *int              `json:"status,omitempty"`
+	StatusIn   []int             `json:"status_in,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	JSON       map[string]any    `json:"json,omitempty"`
+	Contains   string            `json:"contains,omitempty"`
+	MinCount   *int              `json:"min_count,omitempty"`
+	ExactCount *int              `json:"exact_count,omitempty"`
+	Allow      *bool             `json:"allow,omitempty"`
+}
+
+// DefaultConfig returns a sensible default configuration when no rig.jsonc exists.
+func DefaultConfig() *Config {
+	return &Config{
+		Name:        "rig",
+		FlowsDir:    "rig/flows",
+		Concurrency: 8,
+		PgProxy: &PgProxyConfig{
+			Enabled:      false,
+			Listen:       "127.0.0.1:15432",
+			ReadCacheTTL: "60s",
+			FreshMarker:  "now() is not null",
+		},
+		Sim: &SimConfig{
+			Listen:   "127.0.0.1:18080",
+			PacksDir: "rig/packs",
+		},
+		Surfaces: map[string]SurfaceConfig{},
+		Actors:   map[string]ActorConfig{},
+	}
+}
+
+// ApplyDefaults fills empty fields on Config.
+func (c *Config) ApplyDefaults() {
+	if c.FlowsDir == "" {
+		c.FlowsDir = "rig/flows"
+	}
+	if c.Concurrency <= 0 {
+		c.Concurrency = 8
+	}
+	if c.PgProxy == nil {
+		c.PgProxy = &PgProxyConfig{}
+	}
+	if c.PgProxy.Listen == "" {
+		c.PgProxy.Listen = "127.0.0.1:15432"
+	}
+	if c.PgProxy.ReadCacheTTL == "" {
+		c.PgProxy.ReadCacheTTL = "60s"
+	}
+	if c.PgProxy.FreshMarker == "" {
+		c.PgProxy.FreshMarker = "now() is not null"
+	}
+	if c.Sim == nil {
+		c.Sim = &SimConfig{}
+	}
+	if c.Sim.Listen == "" {
+		c.Sim.Listen = "127.0.0.1:18080"
+	}
+	if c.Sim.PacksDir == "" {
+		c.Sim.PacksDir = "rig/packs"
+	}
+	if c.Surfaces == nil {
+		c.Surfaces = map[string]SurfaceConfig{}
+	}
+	for k, s := range c.Surfaces {
+		if s.Kind == "" {
+			s.Kind = "http"
+			c.Surfaces[k] = s
+		}
+	}
+	if c.Actors == nil {
+		c.Actors = map[string]ActorConfig{}
+	}
+}
+
+// LoadConfig reads and parses a rig.jsonc file.
+func LoadConfig(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg Config
+	if err := jsonc.Unmarshal(b, &cfg); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	cfg.ApplyDefaults()
+	return &cfg, nil
+}
+
+// LoadPack reads and parses a pack *.jsonc file.
+func LoadPack(path string) (*Pack, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePack(b, path)
+}
+
+// ParsePack parses raw JSONC bytes into a Pack.
+func ParsePack(data []byte, source string) (*Pack, error) {
+	var p Pack
+	if err := jsonc.Unmarshal(data, &p); err != nil {
+		return nil, fmt.Errorf("%s: %w", source, err)
+	}
+	return &p, nil
+}
+
+// LoadFlow reads and parses a flow *.jsonc file.
+func LoadFlow(path string) (*Flow, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseFlow(b, path)
+}
+
+// ParseFlow parses raw JSONC bytes into a Flow.
+func ParseFlow(data []byte, source string) (*Flow, error) {
+	var f Flow
+	if err := jsonc.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("%s: %w", source, err)
+	}
+	return &f, nil
+}
+
+// DiscoverJSONC returns sorted *.jsonc and *.json files under dir (non-recursive).
+func DiscoverJSONC(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasSuffix(name, ".jsonc") || strings.HasSuffix(name, ".json") {
+			out = append(out, filepath.Join(dir, name))
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}

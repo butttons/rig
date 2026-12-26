@@ -1,0 +1,623 @@
+package pgproxy
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgproto3/v2"
+)
+
+// Options configures a Hyperdrive-mimicking wire-level Postgres proxy.
+type Options struct {
+	ListenAddr   string
+	UpstreamAddr string
+	ReadCacheTTL time.Duration
+	FreshMarker  string
+	Now          func() time.Time
+}
+
+// StatsSnapshot captures live cache and stale-read metrics.
+type StatsSnapshot struct {
+	Hits            uint64 `json:"hits"`
+	Misses          uint64 `json:"misses"`
+	Bypasses        uint64 `json:"bypasses"`
+	Writes          uint64 `json:"writes"`
+	StaleAfterWrite uint64 `json:"stale_after_write"`
+	Entries         int    `json:"entries"`
+	ReadCacheTTL    string `json:"read_cache_ttl"`
+	FreshMarker     string `json:"fresh_marker"`
+}
+
+type cacheEntry struct {
+	wireBytes  []byte
+	expiresAt  time.Time
+	writeEpoch uint64
+}
+
+// Proxy is a wire-level Postgres proxy that caches read-only SELECT responses
+// for ReadCacheTTL and intentionally never invalidates on writes.
+type Proxy struct {
+	opts Options
+
+	mu    sync.RWMutex
+	cache map[string]cacheEntry
+
+	hits            atomic.Uint64
+	misses          atomic.Uint64
+	bypasses        atomic.Uint64
+	writes          atomic.Uint64
+	staleAfterWrite atomic.Uint64
+	writeEpoch      atomic.Uint64
+
+	lnMu sync.Mutex
+	ln   net.Listener
+}
+
+// New creates a new Proxy with sensible defaults.
+func New(opts Options) *Proxy {
+	if opts.ReadCacheTTL == 0 {
+		opts.ReadCacheTTL = 60 * time.Second
+	}
+	if opts.FreshMarker == "" {
+		opts.FreshMarker = "now() is not null"
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	return &Proxy{
+		opts:  opts,
+		cache: make(map[string]cacheEntry),
+	}
+}
+
+// Stats returns a point-in-time snapshot of proxy counters.
+func (p *Proxy) Stats() StatsSnapshot {
+	p.mu.RLock()
+	entries := len(p.cache)
+	p.mu.RUnlock()
+	return StatsSnapshot{
+		Hits:            p.hits.Load(),
+		Misses:          p.misses.Load(),
+		Bypasses:        p.bypasses.Load(),
+		Writes:          p.writes.Load(),
+		StaleAfterWrite: p.staleAfterWrite.Load(),
+		Entries:         entries,
+		ReadCacheTTL:    p.opts.ReadCacheTTL.String(),
+		FreshMarker:     p.opts.FreshMarker,
+	}
+}
+
+// ClearCache removes all cached entries (does not happen automatically on writes).
+func (p *Proxy) ClearCache() {
+	p.mu.Lock()
+	clear(p.cache)
+	p.mu.Unlock()
+}
+
+// StatsHandler exposes GET /_pg/stats and POST /_pg/cache/clear.
+func (p *Proxy) StatsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/_pg/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(p.Stats())
+	})
+	mux.HandleFunc("/_pg/cache/clear", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		p.ClearCache()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"cleared": true})
+	})
+	return mux
+}
+
+// ListenAndServe starts accepting Postgres client connections on opts.ListenAddr.
+func (p *Proxy) ListenAndServe(ctx context.Context) error {
+	ln, err := net.Listen("tcp", p.opts.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("pgproxy listen %s: %w", p.opts.ListenAddr, err)
+	}
+	return p.Serve(ctx, ln)
+}
+
+// Serve accepts Postgres connections on ln until ctx is cancelled.
+func (p *Proxy) Serve(ctx context.Context, ln net.Listener) error {
+	p.lnMu.Lock()
+	p.ln = ln
+	p.lnMu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		}
+		go p.handleConn(ctx, conn)
+	}
+}
+
+// Addr returns the listener address if serving.
+func (p *Proxy) Addr() string {
+	p.lnMu.Lock()
+	defer p.lnMu.Unlock()
+	if p.ln == nil {
+		return p.opts.ListenAddr
+	}
+	return p.ln.Addr().String()
+}
+
+func (p *Proxy) handleConn(ctx context.Context, clientConn net.Conn) {
+	defer clientConn.Close()
+
+	backend := pgproto3.NewBackend(pgproto3.NewChunkReader(clientConn), clientConn)
+
+	// Handle optional SSLRequest before StartupMessage.
+	var startup *pgproto3.StartupMessage
+	for {
+		msg, err := backend.ReceiveStartupMessage()
+		if err != nil {
+			return
+		}
+		switch m := msg.(type) {
+		case *pgproto3.SSLRequest:
+			if _, err := clientConn.Write([]byte{'N'}); err != nil {
+				return
+			}
+		case *pgproto3.StartupMessage:
+			startup = m
+		case *pgproto3.CancelRequest:
+			// Forward cancel request directly to upstream.
+			if up, err := net.DialTimeout("tcp", p.opts.UpstreamAddr, 5*time.Second); err == nil {
+				if raw, err := m.Encode(nil); err == nil {
+					_, _ = up.Write(raw)
+				}
+				_ = up.Close()
+			}
+			return
+		default:
+			return
+		}
+		if startup != nil {
+			break
+		}
+	}
+
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	upConn, err := dialer.DialContext(ctx, "tcp", p.opts.UpstreamAddr)
+	if err != nil {
+		errMsg := &pgproto3.ErrorResponse{
+			Severity: "FATAL",
+			Code:     "08006",
+			Message:  fmt.Sprintf("rig pgproxy: upstream %s unavailable: %v", p.opts.UpstreamAddr, err),
+		}
+		if raw, err := errMsg.Encode(nil); err == nil {
+			_, _ = clientConn.Write(raw)
+		}
+		return
+	}
+	defer upConn.Close()
+
+	frontend := pgproto3.NewFrontend(pgproto3.NewChunkReader(upConn), upConn)
+
+	// Send startup message to upstream.
+	if raw, err := startup.Encode(nil); err != nil {
+		return
+	} else if _, err := upConn.Write(raw); err != nil {
+		return
+	}
+
+	// Relay startup & auth exchange until ReadyForQuery.
+	for {
+		upMsg, err := frontend.Receive()
+		if err != nil {
+			return
+		}
+		if raw, err := upMsg.Encode(nil); err != nil {
+			return
+		} else if _, err := clientConn.Write(raw); err != nil {
+			return
+		}
+		switch m := upMsg.(type) {
+		case *pgproto3.AuthenticationCleartextPassword,
+			*pgproto3.AuthenticationMD5Password,
+			*pgproto3.AuthenticationSASL,
+			*pgproto3.AuthenticationSASLContinue:
+			cMsg, err := backend.Receive()
+			if err != nil {
+				return
+			}
+			if raw, err := cMsg.Encode(nil); err != nil {
+				return
+			} else if _, err := upConn.Write(raw); err != nil {
+				return
+			}
+		case *pgproto3.ReadyForQuery:
+			goto ready
+		case *pgproto3.ErrorResponse:
+			_ = m
+			return
+		}
+	}
+
+ready:
+	prepared := make(map[string]string)
+	upstreamParsed := make(map[string]bool)
+	portals := make(map[string]portalInfo)
+	var extBatch []pgproto3.FrontendMessage
+
+	for {
+		msg, err := backend.Receive()
+		if err != nil {
+			return
+		}
+
+		switch m := msg.(type) {
+		case *pgproto3.Terminate:
+			if raw, err := m.Encode(nil); err == nil {
+				_, _ = upConn.Write(raw)
+			}
+			return
+
+		case *pgproto3.Query:
+			if err := p.handleSimpleQuery(clientConn, upConn, frontend, m); err != nil {
+				return
+			}
+
+		case *pgproto3.Parse:
+			cp := cloneParse(m)
+			extBatch = append(extBatch, cp)
+
+		case *pgproto3.Bind:
+			cp := cloneBind(m)
+			extBatch = append(extBatch, cp)
+
+		case *pgproto3.Describe:
+			cp := &pgproto3.Describe{ObjectType: m.ObjectType, Name: m.Name}
+			extBatch = append(extBatch, cp)
+
+		case *pgproto3.Execute:
+			cp := &pgproto3.Execute{Portal: m.Portal, MaxRows: m.MaxRows}
+			extBatch = append(extBatch, cp)
+
+		case *pgproto3.Close:
+			cp := &pgproto3.Close{ObjectType: m.ObjectType, Name: m.Name}
+			extBatch = append(extBatch, cp)
+
+		case *pgproto3.Flush:
+			extBatch = append(extBatch, &pgproto3.Flush{})
+
+		case *pgproto3.Sync:
+			extBatch = append(extBatch, &pgproto3.Sync{})
+			if err := p.handleExtendedBatch(clientConn, upConn, frontend, extBatch, prepared, upstreamParsed, portals); err != nil {
+				return
+			}
+			extBatch = extBatch[:0]
+
+		default:
+			// Pass through any other message directly.
+			if raw, err := m.Encode(nil); err != nil {
+				return
+			} else if _, err := upConn.Write(raw); err != nil {
+				return
+			}
+		}
+	}
+}
+
+type portalInfo struct {
+	stmtName string
+	sql      string
+	paramKey string
+}
+
+func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, frontend *pgproto3.Frontend, q *pgproto3.Query) error {
+	sql := q.String
+	if HasFreshMarker(sql, p.opts.FreshMarker) {
+		p.bypasses.Add(1)
+	}
+	if IsWriteQuery(sql) {
+		p.writes.Add(1)
+		p.writeEpoch.Add(1)
+	}
+
+	cacheable := IsCacheableSelect(sql, p.opts.FreshMarker)
+	cacheKey := ""
+	if cacheable {
+		cacheKey = "simple:" + hashString(strings.TrimSpace(sql))
+		if wire, ok := p.lookupCache(cacheKey); ok {
+			_, err := clientConn.Write(wire)
+			return err
+		}
+		p.misses.Add(1)
+	}
+
+	raw, err := q.Encode(nil)
+	if err != nil {
+		return err
+	}
+	if _, err := upConn.Write(raw); err != nil {
+		return err
+	}
+
+	wire, hadErr, err := relayUntilReady(clientConn, frontend)
+	if err != nil {
+		return err
+	}
+	if cacheable && !hadErr {
+		p.storeCache(cacheKey, wire)
+	}
+	return nil
+}
+
+func (p *Proxy) handleExtendedBatch(
+	clientConn, upConn net.Conn,
+	frontend *pgproto3.Frontend,
+	batch []pgproto3.FrontendMessage,
+	prepared map[string]string,
+	upstreamParsed map[string]bool,
+	portals map[string]portalInfo,
+) error {
+	// Analyze batch for cacheability, writes, fresh markers, and prepared statements.
+	cacheable := true
+	execCount := 0
+	var execSQL string
+	var execParamKey string
+	var shapeParts []string
+	needsUpstreamParse := false
+
+	for _, raw := range batch {
+		switch m := raw.(type) {
+		case *pgproto3.Parse:
+			prepared[m.Name] = m.Query
+			shapeParts = append(shapeParts, fmt.Sprintf("P:%s", m.Name))
+			if m.Name != "" && !upstreamParsed[m.Name] {
+				needsUpstreamParse = true
+			}
+			if HasFreshMarker(m.Query, p.opts.FreshMarker) {
+				p.bypasses.Add(1)
+			}
+			if IsWriteQuery(m.Query) {
+				p.writes.Add(1)
+				p.writeEpoch.Add(1)
+				cacheable = false
+			}
+			if !IsCacheableSelect(m.Query, p.opts.FreshMarker) {
+				cacheable = false
+			}
+
+		case *pgproto3.Bind:
+			sql := prepared[m.PreparedStatement]
+			pk := hashBind(m)
+			portals[m.DestinationPortal] = portalInfo{
+				stmtName: m.PreparedStatement,
+				sql:      sql,
+				paramKey: pk,
+			}
+			shapeParts = append(shapeParts, fmt.Sprintf("B:%s", m.DestinationPortal))
+			if HasFreshMarker(sql, p.opts.FreshMarker) {
+				p.bypasses.Add(1)
+			}
+			if IsWriteQuery(sql) {
+				p.writes.Add(1)
+				p.writeEpoch.Add(1)
+				cacheable = false
+			}
+			if !IsCacheableSelect(sql, p.opts.FreshMarker) {
+				cacheable = false
+			}
+
+		case *pgproto3.Describe:
+			shapeParts = append(shapeParts, fmt.Sprintf("D:%c:%s", m.ObjectType, m.Name))
+
+		case *pgproto3.Execute:
+			execCount++
+			pi := portals[m.Portal]
+			execSQL = pi.sql
+			execParamKey = pi.paramKey
+			shapeParts = append(shapeParts, fmt.Sprintf("E:%s:%d", m.Portal, m.MaxRows))
+
+		case *pgproto3.Close:
+			if m.ObjectType == 'S' {
+				delete(prepared, m.Name)
+				delete(upstreamParsed, m.Name)
+			} else if m.ObjectType == 'P' {
+				delete(portals, m.Name)
+			}
+			cacheable = false
+
+		case *pgproto3.Flush:
+			cacheable = false
+
+		case *pgproto3.Sync:
+			shapeParts = append(shapeParts, "S")
+		}
+	}
+
+	if execCount != 1 || execSQL == "" || needsUpstreamParse {
+		cacheable = false
+	}
+
+	cacheKey := ""
+	if cacheable {
+		cacheKey = "ext:" + hashString(strings.Join(shapeParts, "|")+"\x00"+strings.TrimSpace(execSQL)+"\x00"+execParamKey)
+		if wire, ok := p.lookupCache(cacheKey); ok {
+			_, err := clientConn.Write(wire)
+			return err
+		}
+		p.misses.Add(1)
+	}
+
+	// Forward full batch to upstream.
+	var outBuf []byte
+	for _, m := range batch {
+		var err error
+		outBuf, err = m.Encode(outBuf)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := upConn.Write(outBuf); err != nil {
+		return err
+	}
+
+	wire, hadErr, err := relayUntilReady(clientConn, frontend)
+	if err != nil {
+		return err
+	}
+	if !hadErr {
+		for _, raw := range batch {
+			if pm, ok := raw.(*pgproto3.Parse); ok && pm.Name != "" {
+				upstreamParsed[pm.Name] = true
+			}
+		}
+		if cacheable {
+			p.storeCache(cacheKey, wire)
+		}
+	}
+	return nil
+}
+
+func (p *Proxy) lookupCache(key string) ([]byte, bool) {
+	now := p.opts.Now()
+	p.mu.RLock()
+	entry, ok := p.cache[key]
+	p.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if now.After(entry.expiresAt) {
+		p.mu.Lock()
+		delete(p.cache, key)
+		p.mu.Unlock()
+		return nil, false
+	}
+	p.hits.Add(1)
+	if entry.writeEpoch < p.writeEpoch.Load() {
+		p.staleAfterWrite.Add(1)
+	}
+	return entry.wireBytes, true
+}
+
+func (p *Proxy) storeCache(key string, wire []byte) {
+	cp := make([]byte, len(wire))
+	copy(cp, wire)
+	p.mu.Lock()
+	p.cache[key] = cacheEntry{
+		wireBytes:  cp,
+		expiresAt:  p.opts.Now().Add(p.opts.ReadCacheTTL),
+		writeEpoch: p.writeEpoch.Load(),
+	}
+	p.mu.Unlock()
+}
+
+func relayUntilReady(clientConn net.Conn, frontend *pgproto3.Frontend) ([]byte, bool, error) {
+	var wire []byte
+	hadErr := false
+	for {
+		msg, err := frontend.Receive()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return wire, hadErr, err
+			}
+			return wire, hadErr, err
+		}
+		encoded, err := msg.Encode(nil)
+		if err != nil {
+			return wire, hadErr, err
+		}
+		if _, err := clientConn.Write(encoded); err != nil {
+			return wire, hadErr, err
+		}
+		wire = append(wire, encoded...)
+		if _, ok := msg.(*pgproto3.ErrorResponse); ok {
+			hadErr = true
+		}
+		if _, ok := msg.(*pgproto3.ReadyForQuery); ok {
+			return wire, hadErr, nil
+		}
+	}
+}
+
+func cloneParse(m *pgproto3.Parse) *pgproto3.Parse {
+	oids := make([]uint32, len(m.ParameterOIDs))
+	copy(oids, m.ParameterOIDs)
+	return &pgproto3.Parse{
+		Name:          m.Name,
+		Query:         m.Query,
+		ParameterOIDs: oids,
+	}
+}
+
+func cloneBind(m *pgproto3.Bind) *pgproto3.Bind {
+	pf := make([]int16, len(m.ParameterFormatCodes))
+	copy(pf, m.ParameterFormatCodes)
+	rf := make([]int16, len(m.ResultFormatCodes))
+	copy(rf, m.ResultFormatCodes)
+	params := make([][]byte, len(m.Parameters))
+	for i, b := range m.Parameters {
+		if b != nil {
+			cp := make([]byte, len(b))
+			copy(cp, b)
+			params[i] = cp
+		}
+	}
+	return &pgproto3.Bind{
+		DestinationPortal:    m.DestinationPortal,
+		PreparedStatement:    m.PreparedStatement,
+		ParameterFormatCodes: pf,
+		Parameters:           params,
+		ResultFormatCodes:    rf,
+	}
+}
+
+func hashString(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashBind(b *pgproto3.Bind) string {
+	h := sha256.New()
+	var buf [4]byte
+	for _, fc := range b.ParameterFormatCodes {
+		binary.BigEndian.PutUint16(buf[:2], uint16(fc))
+		h.Write(buf[:2])
+	}
+	h.Write([]byte{0xff})
+	for _, p := range b.Parameters {
+		if p == nil {
+			binary.BigEndian.PutUint32(buf[:], 0xffffffff)
+			h.Write(buf[:])
+		} else {
+			binary.BigEndian.PutUint32(buf[:], uint32(len(p)))
+			h.Write(buf[:])
+			h.Write(p)
+		}
+	}
+	h.Write([]byte{0xfe})
+	for _, fc := range b.ResultFormatCodes {
+		binary.BigEndian.PutUint16(buf[:2], uint16(fc))
+		h.Write(buf[:2])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}

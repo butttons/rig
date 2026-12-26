@@ -1,0 +1,79 @@
+{
+  // Declarative Resend Email API simulator pack
+  "name": "resend",
+  "description": "Local Resend API simulator capturing outbound emails in an inspectable SQLite table and ledger.",
+  "tables": [
+    {
+      "name": "emails",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "from_addr", "type": "TEXT" },
+        { "name": "to_addr", "type": "JSON" },
+        { "name": "subject", "type": "TEXT" },
+        { "name": "html", "type": "TEXT" },
+        { "name": "text_body", "type": "TEXT" },
+        { "name": "created_at", "type": "TEXT" }
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/emails",
+      "op": "insert",
+      "table": "emails",
+      "status": 200,
+      "required_fields": ["from", "to", "subject"],
+      "values": {
+        "id": "re_{{uuid}}",
+        "from_addr": "{{body.from}}",
+        "to_addr": "{{body.to}}",
+        "subject": "{{body.subject}}",
+        "html": "{{body.html}}",
+        "text_body": "{{body.text}}",
+        "created_at": "{{now}}"
+      },
+      "response": {
+        "id": "{{row.id}}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/emails",
+      "op": "select",
+      "table": "emails",
+      "response": {
+        "object": "list",
+        "data": "{{rows}}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/emails/:id",
+      "op": "select",
+      "table": "emails",
+      "where": { "id": "{{params.id}}" },
+      "single": true,
+      "not_found_status": 404,
+      "not_found_body": { "statusCode": 404, "name": "not_found", "message": "Email not found" },
+      "response": {
+        "id": "{{row.id}}",
+        "from": "{{row.from_addr}}",
+        "to": "{{row.to_addr}}",
+        "subject": "{{row.subject}}",
+        "html": "{{row.html}}",
+        "text": "{{row.text_body}}",
+        "created_at": "{{row.created_at}}"
+      }
+    }
+  ],
+  "faults": {
+    "rate-limit": {
+      "description": "Return HTTP 429 rate_limit_exceeded on POST /emails",
+      "match": { "method": "POST", "path": "/emails" },
+      "status": 429,
+      "headers": { "Retry-After": "60" },
+      "body": { "statusCode": 429, "name": "rate_limit_exceeded", "message": "Too many requests" }
+    }
+  }
+}

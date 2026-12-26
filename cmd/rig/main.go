@@ -1,0 +1,603 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/butttons/rig/internal/config"
+	"github.com/butttons/rig/internal/guide"
+	"github.com/butttons/rig/internal/pgproxy"
+	"github.com/butttons/rig/internal/runner"
+	"github.com/butttons/rig/internal/sim"
+	"github.com/butttons/rig/packs"
+	"github.com/butttons/rig/schemas"
+)
+
+const version = "0.1.0-phase1"
+
+func main() {
+	os.Exit(runCLI(os.Args[1:]))
+}
+
+func runCLI(args []string) int {
+	if len(args) == 0 {
+		text, _ := guide.Get("overview")
+		printText(os.Stdout, text, true, "rig doctor", "rig validate", "rig sim probe meta-graph GET /v25.0/me/accounts")
+		return 0
+	}
+
+	switch args[0] {
+	case "version", "--version", "-v":
+		return cmdVersion(args[1:])
+	case "guide", "help", "--help", "-h":
+		return cmdGuide(args[1:])
+	case "schema":
+		return cmdSchema(args[1:])
+	case "validate":
+		return cmdValidate(args[1:])
+	case "doctor":
+		return cmdDoctor(args[1:])
+	case "sim":
+		return cmdSim(args[1:])
+	case "up":
+		return cmdUp(args[1:])
+	case "run":
+		return cmdRun(args[1:])
+	default:
+		return printCLIError(
+			os.Stderr,
+			fmt.Sprintf("unknown command %q", args[0]),
+			"run `rig guide` to see all available commands",
+			"rig guide", "rig doctor", "rig validate",
+		)
+	}
+}
+
+func cmdVersion(args []string) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig version [--json]")
+	}
+	info := map[string]string{
+		"name":    "rig",
+		"version": version,
+		"go":      runtime.Version(),
+		"os":      runtime.GOOS,
+		"arch":    runtime.GOARCH,
+	}
+	if *asJSON {
+		_ = printJSON(os.Stdout, info, true)
+		return 0
+	}
+	fmt.Fprintf(os.Stdout, "rig %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	return 0
+}
+
+func cmdGuide(args []string) int {
+	fs := flag.NewFlagSet("guide", flag.ContinueOnError)
+	full := fs.Bool("full", false, "disable head+tail stdout bounding")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig guide [overview|packs|flows|pg-proxy|sim]")
+	}
+	topic := "overview"
+	if fs.NArg() > 0 {
+		topic = fs.Arg(0)
+	}
+	text, err := guide.Get(topic)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig guide overview", "rig guide packs", "rig guide flows")
+	}
+	if *asJSON {
+		_ = printJSON(os.Stdout, map[string]any{"topic": topic, "content": text, "topics": guide.Topics()}, *full)
+		return 0
+	}
+	printText(os.Stdout, text, *full)
+	return 0
+}
+
+func cmdSchema(args []string) int {
+	fs := flag.NewFlagSet("schema", flag.ContinueOnError)
+	full := fs.Bool("full", true, "print full JSON schema")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig schema <config|pack|flow>")
+	}
+	if fs.NArg() < 1 {
+		return printCLIError(
+			os.Stderr,
+			"missing schema name",
+			"pass one of: config, pack, flow",
+			"rig schema config", "rig schema pack", "rig schema flow",
+		)
+	}
+	b, err := schemas.Get(fs.Arg(0))
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig schema <config|pack|flow>", "rig schema config", "rig schema pack", "rig schema flow")
+	}
+	printText(os.Stdout, string(b), *full)
+	return 0
+}
+
+func loadConfigOrDefault(path string) (*config.Config, bool, error) {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return config.DefaultConfig(), false, nil
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		return nil, true, err
+	}
+	return cfg, true, nil
+}
+
+func cmdValidate(args []string) int {
+	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
+	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
+	asJSON := fs.Bool("json", false, "output JSON")
+	full := fs.Bool("full", false, "disable head+tail bounding")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig validate [--config rig.jsonc] [--json]")
+	}
+
+	var allErrs []config.ValidationError
+	cfg, hasCfg, err := loadConfigOrDefault(*cfgPath)
+	if err != nil {
+		allErrs = append(allErrs, config.ValidationError{
+			File:    *cfgPath,
+			Pointer: "/",
+			Message: err.Error(),
+			Hint:    "fix JSONC syntax or run `rig schema config`",
+		})
+		cfg = config.DefaultConfig()
+	} else if hasCfg {
+		allErrs = append(allErrs, config.ValidateConfig(*cfgPath, cfg)...)
+	}
+
+	_, loadedPacks, err := packs.LoadAll(cfg.Sim.PacksDir)
+	if err != nil {
+		allErrs = append(allErrs, config.ValidationError{
+			File:    cfg.Sim.PacksDir,
+			Pointer: "/",
+			Message: err.Error(),
+			Hint:    "fix pack JSONC syntax or run `rig schema pack`",
+		})
+	} else {
+		for _, lp := range loadedPacks {
+			allErrs = append(allErrs, config.ValidatePack(lp.Source, lp.Pack)...)
+		}
+	}
+
+	flowFiles, err := config.DiscoverJSONC(cfg.FlowsDir)
+	if err != nil {
+		allErrs = append(allErrs, config.ValidationError{
+			File:    cfg.FlowsDir,
+			Pointer: "/",
+			Message: err.Error(),
+			Hint:    "ensure flows_dir is readable",
+		})
+	}
+	for _, ff := range flowFiles {
+		fl, err := config.LoadFlow(ff)
+		if err != nil {
+			allErrs = append(allErrs, config.ValidationError{
+				File:    ff,
+				Pointer: "/",
+				Message: err.Error(),
+				Hint:    "fix flow JSONC syntax or run `rig schema flow`",
+			})
+			continue
+		}
+		allErrs = append(allErrs, config.ValidateFlow(ff, fl, cfg)...)
+	}
+
+	summary := map[string]any{
+		"ok":          len(allErrs) == 0,
+		"config_file": *cfgPath,
+		"config_used": hasCfg,
+		"packs":       len(loadedPacks),
+		"flows":       len(flowFiles),
+		"errors":      allErrs,
+	}
+	if *asJSON {
+		_ = printJSON(os.Stdout, summary, *full)
+		if len(allErrs) > 0 {
+			return 1
+		}
+		return 0
+	}
+
+	if len(allErrs) == 0 {
+		msg := fmt.Sprintf("OK  validated config=%v packs=%d flows=%d errors=0", hasCfg, len(loadedPacks), len(flowFiles))
+		printText(os.Stdout, msg, *full, "rig doctor", "rig sim probe meta-graph GET /v25.0/me/accounts")
+		return 0
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "FAIL  %d validation error(s):\n", len(allErrs))
+	for _, e := range allErrs {
+		fmt.Fprintf(&b, "  - %s\n", e.Error())
+	}
+	printText(os.Stdout, b.String(), *full, "rig schema config", "rig schema pack", "rig schema flow")
+	return 1
+}
+
+func cmdDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
+	asJSON := fs.Bool("json", false, "output JSON")
+	full := fs.Bool("full", false, "disable head+tail bounding")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig doctor [--config rig.jsonc] [--json]")
+	}
+
+	type check struct {
+		Name   string `json:"name"`
+		Status string `json:"status"`
+		Detail string `json:"detail"`
+	}
+	var checks []check
+	allOK := true
+
+	checks = append(checks, check{Name: "binary", Status: "ok", Detail: fmt.Sprintf("rig %s (%s)", version, runtime.Version())})
+	checks = append(checks, check{Name: "schemas", Status: "ok", Detail: strings.Join(schemas.Names(), ", ")})
+
+	cfg, hasCfg, err := loadConfigOrDefault(*cfgPath)
+	if err != nil {
+		allOK = false
+		checks = append(checks, check{Name: "config", Status: "fail", Detail: err.Error()})
+		cfg = config.DefaultConfig()
+	} else if hasCfg {
+		checks = append(checks, check{Name: "config", Status: "ok", Detail: *cfgPath})
+	} else {
+		checks = append(checks, check{Name: "config", Status: "warn", Detail: fmt.Sprintf("%s not found (using defaults)", *cfgPath)})
+	}
+
+	packList, _, err := packs.LoadAll(cfg.Sim.PacksDir)
+	if err != nil {
+		allOK = false
+		checks = append(checks, check{Name: "packs", Status: "fail", Detail: err.Error()})
+	} else {
+		names := make([]string, len(packList))
+		for i, p := range packList {
+			names[i] = p.Name
+		}
+		checks = append(checks, check{Name: "packs", Status: "ok", Detail: fmt.Sprintf("%d loaded (%s)", len(packList), strings.Join(names, ", "))})
+	}
+
+	// Quick local port bind check for sim.listen (zero external network calls).
+	if ln, err := net.Listen("tcp", cfg.Sim.Listen); err == nil {
+		_ = ln.Close()
+		checks = append(checks, check{Name: "sim_port", Status: "ok", Detail: cfg.Sim.Listen + " available"})
+	} else {
+		checks = append(checks, check{Name: "sim_port", Status: "warn", Detail: cfg.Sim.Listen + " in use (sim may already be running)"})
+	}
+
+	if *asJSON {
+		_ = printJSON(os.Stdout, map[string]any{"ok": allOK, "checks": checks}, *full)
+		if !allOK {
+			return 1
+		}
+		return 0
+	}
+
+	var b strings.Builder
+	for _, c := range checks {
+		fmt.Fprintf(&b, "%-4s  %-10s  %s\n", strings.ToUpper(c.Status), c.Name, c.Detail)
+	}
+	printText(os.Stdout, b.String(), *full, "rig validate", "rig sim probe meta-graph GET /v25.0/me/accounts")
+	if !allOK {
+		return 1
+	}
+	return 0
+}
+
+func cmdSim(args []string) int {
+	if len(args) > 0 && args[0] == "probe" {
+		return cmdSimProbe(args[1:])
+	}
+
+	fs := flag.NewFlagSet("sim", flag.ContinueOnError)
+	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
+	listen := fs.String("listen", "", "listen address (default from rig.jsonc or 127.0.0.1:18080)")
+	packsDir := fs.String("packs-dir", "", "local override packs directory")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig sim [--listen 127.0.0.1:18080] | rig sim probe <pack> <METHOD> <path>")
+	}
+
+	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect config errors", "rig validate")
+	}
+	if *listen != "" {
+		cfg.Sim.Listen = *listen
+	}
+	if *packsDir != "" {
+		cfg.Sim.PacksDir = *packsDir
+	}
+
+	packList, _, err := packs.LoadAll(cfg.Sim.PacksDir)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect pack errors", "rig validate")
+	}
+	eng, err := sim.NewEngine(packList, cfg.Sim.Secrets)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "check pack table/route definitions", "rig validate")
+	}
+	defer eng.Close()
+
+	srv := &http.Server{Addr: cfg.Sim.Listen, Handler: eng}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	fmt.Fprintf(os.Stdout, "rig sim listening on http://%s (%d packs loaded)\n", cfg.Sim.Listen, len(packList))
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return printCLIError(os.Stderr, err.Error(), fmt.Sprintf("rig sim --listen 127.0.0.1:18081"))
+	}
+	return 0
+}
+
+type headerList []string
+
+func (h *headerList) String() string { return strings.Join(*h, ", ") }
+func (h *headerList) Set(v string) error {
+	*h = append(*h, v)
+	return nil
+}
+
+func cmdSimProbe(args []string) int {
+	fs := flag.NewFlagSet("sim probe", flag.ContinueOnError)
+	packsDir := fs.String("packs-dir", "rig/packs", "local override packs directory")
+	bodyStr := fs.String("body", "", "request JSON body")
+	asJSON := fs.Bool("json", false, "output structured JSON envelope")
+	full := fs.Bool("full", false, "disable head+tail stdout bounding")
+	var hdrFlags headerList
+	fs.Var(&hdrFlags, "header", "request header in Key:Value format (repeatable)")
+
+	// Allow flags both before and after positional args by separating them cleanly.
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && a != "--json" && a != "-json" && a != "--full" && a != "-full" && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		} else {
+			posArgs = append(posArgs, a)
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig sim probe <pack> <METHOD> <path>")
+	}
+	if len(posArgs) < 3 {
+		return printCLIError(
+			os.Stderr,
+			"usage: rig sim probe <pack> <METHOD> <path>",
+			"example: rig sim probe meta-graph GET /v25.0/me/accounts",
+			"rig sim probe meta-graph GET /v25.0/me/accounts",
+			"rig sim probe stripe GET /v1/customers",
+		)
+	}
+
+	packName, method, reqPath := posArgs[0], strings.ToUpper(posArgs[1]), posArgs[2]
+	packList, _, err := packs.LoadAll(*packsDir)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect packs", "rig validate")
+	}
+	eng, err := sim.NewEngine(packList, nil)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+	}
+	defer eng.Close()
+
+	hdrs := map[string]string{}
+	for _, h := range hdrFlags {
+		k, v, ok := strings.Cut(h, ":")
+		if ok {
+			hdrs[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+
+	code, respHdrs, respBody, err := eng.Probe(packName, method, reqPath, []byte(*bodyStr), hdrs)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig sim probe meta-graph GET /v25.0/me/accounts")
+	}
+
+	if *asJSON {
+		var parsed any
+		if err := json.Unmarshal(respBody, &parsed); err != nil {
+			parsed = string(respBody)
+		}
+		_ = printJSON(os.Stdout, map[string]any{
+			"pack":    packName,
+			"method":  method,
+			"path":    reqPath,
+			"status":  code,
+			"headers": respHdrs,
+			"body":    parsed,
+		}, *full)
+		if code >= 400 {
+			return 1
+		}
+		return 0
+	}
+
+	if !isTTY(os.Stdout) {
+		fmt.Fprintf(os.Stdout, "%d %s %s/%s %s\n", code, method, packName, strings.TrimPrefix(reqPath, "/"), strings.TrimSpace(string(respBody)))
+	} else {
+		var pretty any
+		bodyOut := string(respBody)
+		if err := json.Unmarshal(respBody, &pretty); err == nil {
+			if pb, err := json.MarshalIndent(pretty, "", "  "); err == nil {
+				bodyOut = string(pb)
+			}
+		}
+		header := fmt.Sprintf("HTTP %d  %s /%s%s\n%s", code, method, packName, reqPath, bodyOut)
+		printText(os.Stdout, header, *full, fmt.Sprintf("rig sim probe %s %s %s --json", packName, method, reqPath))
+	}
+	if code >= 400 {
+		return 1
+	}
+	return 0
+}
+
+func cmdUp(args []string) int {
+	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig up [--config rig.jsonc]")
+	}
+
+	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+	}
+	if errs := config.ValidateConfig(*cfgPath, cfg); len(errs) > 0 {
+		return printCLIError(os.Stderr, errs[0].Error(), errs[0].Hint, "rig validate")
+	}
+
+	packList, _, err := packs.LoadAll(cfg.Sim.PacksDir)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+	}
+	eng, err := sim.NewEngine(packList, cfg.Sim.Secrets)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+	}
+	defer eng.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	mux := http.NewServeMux()
+	if cfg.PgProxy != nil && cfg.PgProxy.Enabled {
+		ttl, _ := cfg.PgProxy.ParsedTTL()
+		proxy := pgproxy.New(pgproxy.Options{
+			ListenAddr:   cfg.PgProxy.Listen,
+			UpstreamAddr: cfg.PgProxy.Upstream,
+			ReadCacheTTL: ttl,
+			FreshMarker:  cfg.PgProxy.FreshMarker,
+		})
+		mux.Handle("/_pg/", proxy.StatsHandler())
+		go func() {
+			if err := proxy.ListenAndServe(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "pgproxy error: %v\n", err)
+			}
+		}()
+		fmt.Fprintf(os.Stdout, "rig pg-proxy listening on %s -> %s (ttl=%s fresh_marker=%q)\n",
+			cfg.PgProxy.Listen, cfg.PgProxy.Upstream, ttl, cfg.PgProxy.FreshMarker)
+	}
+	mux.Handle("/", eng)
+
+	srv := &http.Server{Addr: cfg.Sim.Listen, Handler: mux}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	fmt.Fprintf(os.Stdout, "rig sim listening on http://%s (%d packs loaded)\n", cfg.Sim.Listen, len(packList))
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return printCLIError(os.Stderr, err.Error(), "check port availability with `rig doctor`", "rig doctor")
+	}
+	return 0
+}
+
+func cmdRun(args []string) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
+	flowFilter := fs.String("flow", "", "run only a specific flow ID")
+	actorFilter := fs.String("actor", "", "run only a specific actor name")
+	concurrency := fs.Int("concurrency", 0, "parallel worker count (default from rig.jsonc)")
+	asJSON := fs.Bool("json", false, "output JSON report")
+	full := fs.Bool("full", false, "disable head+tail stdout bounding")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig run [--flow <id>] [--actor <actor>] [--json]")
+	}
+
+	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+	}
+	flowFiles, err := config.DiscoverJSONC(cfg.FlowsDir)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "check flows_dir in rig.jsonc", "rig validate")
+	}
+	var flows []*config.Flow
+	for _, f := range flowFiles {
+		fl, err := config.LoadFlow(f)
+		if err != nil {
+			return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+		}
+		flows = append(flows, fl)
+	}
+
+	packList, _, err := packs.LoadAll(cfg.Sim.PacksDir)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+	}
+	eng, err := sim.NewEngine(packList, cfg.Sim.Secrets)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+	}
+	defer eng.Close()
+
+	rep, err := runner.Run(context.Background(), runner.Options{
+		Config:      cfg,
+		Flows:       flows,
+		Sim:         eng,
+		FlowFilter:  *flowFilter,
+		ActorFilter: *actorFilter,
+		Concurrency: *concurrency,
+	})
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig validate")
+	}
+
+	if *asJSON {
+		_ = printJSON(os.Stdout, rep, *full)
+		if rep.Failed > 0 {
+			return 1
+		}
+		return 0
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "RIG MATRIX  total=%d passed=%d failed=%d duration=%dms\n", rep.Total, rep.Passed, rep.Failed, rep.DurationMS)
+	if len(rep.Clusters) > 0 {
+		b.WriteString("\nFailure Clusters:\n")
+		for i, cl := range rep.Clusters {
+			fmt.Fprintf(&b, "  %d) [%dx] %s\n     repro: %s\n", i+1, cl.Count, cl.Signature, cl.Repro)
+		}
+	}
+	var next []string
+	if len(rep.Clusters) > 0 {
+		next = append(next, rep.Clusters[0].Repro)
+	} else {
+		next = append(next, "rig validate", "rig guide flows")
+	}
+	printText(os.Stdout, b.String(), *full, next...)
+	if rep.Failed > 0 {
+		return 1
+	}
+	return 0
+}

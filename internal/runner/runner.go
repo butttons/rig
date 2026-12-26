@@ -1,0 +1,586 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/butttons/rig/internal/config"
+	"github.com/butttons/rig/internal/sim"
+)
+
+// Options configures a matrix flow run.
+type Options struct {
+	Config      *config.Config
+	Flows       []*config.Flow
+	Sim         *sim.Engine // optional in-process simulator (cloned per worker for <1ms isolation)
+	FlowFilter  string
+	ActorFilter string
+	Concurrency int
+	Client      *http.Client
+}
+
+// CaseResult is the outcome of running one (flow, actor) pair.
+type CaseResult struct {
+	FlowID    string        `json:"flow_id"`
+	Actor     string        `json:"actor"`
+	Plan      string        `json:"plan,omitempty"`
+	Role      string        `json:"role,omitempty"`
+	Tenant    string        `json:"tenant,omitempty"`
+	Passed    bool          `json:"passed"`
+	Duration  time.Duration `json:"duration_ns"`
+	StepsRun  int           `json:"steps_run"`
+	FailedAt  string        `json:"failed_at,omitempty"`
+	RootCause string        `json:"root_cause,omitempty"`
+	Repro     string        `json:"repro,omitempty"`
+}
+
+// FailureCluster groups failed matrix cases by identical root-cause signature.
+type FailureCluster struct {
+	Signature string       `json:"signature"`
+	Count     int          `json:"count"`
+	Cases     []CaseResult `json:"cases"`
+	Repro     string       `json:"repro"`
+}
+
+// Report summarizes the full matrix execution.
+type Report struct {
+	Total      int              `json:"total"`
+	Passed     int              `json:"passed"`
+	Failed     int              `json:"failed"`
+	DurationMS int64            `json:"duration_ms"`
+	Results    []CaseResult     `json:"results"`
+	Clusters   []FailureCluster `json:"clusters,omitempty"`
+}
+
+type workItem struct {
+	flow      *config.Flow
+	actorName string
+	actor     config.ActorConfig
+}
+
+// Run executes the (flows x actors) matrix in parallel with per-case simulator snapshot isolation.
+func Run(ctx context.Context, opts Options) (*Report, error) {
+	start := time.Now()
+	cfg := opts.Config
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	client := opts.Client
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	concurrency := opts.Concurrency
+	if concurrency <= 0 {
+		concurrency = cfg.Concurrency
+	}
+	if concurrency <= 0 {
+		concurrency = 8
+	}
+
+	items := buildMatrix(cfg, opts.Flows, opts.FlowFilter, opts.ActorFilter)
+	results := make([]CaseResult, len(items))
+
+	if len(items) == 0 {
+		return &Report{DurationMS: time.Since(start).Milliseconds()}, nil
+	}
+
+	workerCount := concurrency
+	if workerCount > len(items) {
+		workerCount = len(items)
+	}
+
+	jobs := make(chan int, len(items))
+	for i := range items {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workerCount)
+	for w := 0; w < workerCount; w++ {
+		go func() {
+			defer wg.Done()
+
+			var localSim *sim.Engine
+			var baseSnap string
+			if opts.Sim != nil {
+				var err error
+				localSim, err = opts.Sim.Clone()
+				if err == nil {
+					defer localSim.Close()
+					baseSnap, _ = localSim.Snapshot()
+				}
+			}
+
+			for idx := range jobs {
+				if localSim != nil && baseSnap != "" {
+					_ = localSim.Restore(baseSnap)
+				}
+				results[idx] = runOne(ctx, cfg, client, localSim, items[idx])
+			}
+		}()
+	}
+	wg.Wait()
+
+	rep := &Report{
+		Total:      len(results),
+		DurationMS: time.Since(start).Milliseconds(),
+		Results:    results,
+	}
+	clusterMap := map[string]*FailureCluster{}
+	for _, r := range results {
+		if r.Passed {
+			rep.Passed++
+			continue
+		}
+		rep.Failed++
+		sig := r.FailedAt + ": " + r.RootCause
+		cl, ok := clusterMap[sig]
+		if !ok {
+			cl = &FailureCluster{Signature: sig, Repro: r.Repro}
+			clusterMap[sig] = cl
+		}
+		cl.Count++
+		cl.Cases = append(cl.Cases, r)
+	}
+	for _, cl := range clusterMap {
+		rep.Clusters = append(rep.Clusters, *cl)
+	}
+	sort.Slice(rep.Clusters, func(i, j int) bool {
+		if rep.Clusters[i].Count != rep.Clusters[j].Count {
+			return rep.Clusters[i].Count > rep.Clusters[j].Count
+		}
+		return rep.Clusters[i].Signature < rep.Clusters[j].Signature
+	})
+	return rep, nil
+}
+
+func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilter string) []workItem {
+	actorNames := make([]string, 0, len(cfg.Actors))
+	for name := range cfg.Actors {
+		actorNames = append(actorNames, name)
+	}
+	sort.Strings(actorNames)
+	if len(actorNames) == 0 {
+		actorNames = []string{"default"}
+	}
+
+	var items []workItem
+	for _, fl := range flows {
+		if flowFilter != "" && fl.ID != flowFilter {
+			continue
+		}
+		selected := actorNames
+		if len(fl.Actors) > 0 && !(len(fl.Actors) == 1 && fl.Actors[0] == "*") {
+			selected = fl.Actors
+		}
+		for _, an := range selected {
+			if actorFilter != "" && an != actorFilter {
+				continue
+			}
+			ac := cfg.Actors[an]
+			items = append(items, workItem{flow: fl, actorName: an, actor: ac})
+		}
+	}
+	return items
+}
+
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, item workItem) CaseResult {
+	start := time.Now()
+	res := CaseResult{
+		FlowID: item.flow.ID,
+		Actor:  item.actorName,
+		Plan:   item.actor.Plan,
+		Role:   item.actor.Role,
+		Tenant: item.actor.Tenant,
+		Passed: true,
+	}
+
+	for i, step := range item.flow.Steps {
+		stepLabel := step.Name
+		if stepLabel == "" {
+			stepLabel = fmt.Sprintf("step[%d](%s)", i, step.Kind)
+		}
+		res.StepsRun = i + 1
+		if err := execStep(ctx, cfg, client, localSim, item.actorName, item.actor, step); err != nil {
+			res.Passed = false
+			res.FailedAt = stepLabel
+			res.RootCause = err.Error()
+			res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
+			break
+		}
+	}
+	res.Duration = time.Since(start)
+	return res
+}
+
+func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, actorName string, actor config.ActorConfig, step config.StepSpec) error {
+	switch step.Kind {
+	case "sim.seed":
+		if localSim == nil {
+			return fmt.Errorf("sim.seed requires an active simulator")
+		}
+		rows := make([]map[string]any, len(step.Rows))
+		for i, r := range step.Rows {
+			rows[i] = renderActorMap(r, actorName, actor)
+		}
+		return localSim.Seed(step.Pack, step.Table, rows)
+
+	case "sim.fault":
+		if localSim == nil {
+			return fmt.Errorf("sim.fault requires an active simulator")
+		}
+		return localSim.SetFault(step.Pack, step.Fault, step.Clear, 0)
+
+	case "sim.webhook":
+		if localSim == nil {
+			return fmt.Errorf("sim.webhook requires an active simulator")
+		}
+		target := renderActorString(step.Target, actorName, actor)
+		payload := renderActorAny(step.Payload, actorName, actor)
+		hdrs := renderActorHeaders(step.Headers, actorName, actor)
+		status, body, _, _, err := localSim.TriggerWebhook(ctx, step.Pack, step.Signer, target, payload, hdrs)
+		if err != nil {
+			return err
+		}
+		return checkExpect(step.Expect, status, nil, body)
+
+	case "sim.assert_ledger":
+		if localSim == nil {
+			return fmt.Errorf("sim.assert_ledger requires an active simulator")
+		}
+		entries := localSim.Ledger(step.Pack, step.Method, renderActorString(step.Path, actorName, actor))
+		if step.Expect != nil {
+			if step.Expect.ExactCount != nil && len(entries) != *step.Expect.ExactCount {
+				return fmt.Errorf("ledger count=%d, want exact %d (pack=%s method=%s path=%s)", len(entries), *step.Expect.ExactCount, step.Pack, step.Method, step.Path)
+			}
+			if step.Expect.MinCount != nil && len(entries) < *step.Expect.MinCount {
+				return fmt.Errorf("ledger count=%d, want >= %d (pack=%s method=%s path=%s)", len(entries), *step.Expect.MinCount, step.Pack, step.Method, step.Path)
+			}
+		} else if len(entries) == 0 {
+			return fmt.Errorf("expected at least 1 ledger entry for pack=%s method=%s path=%s", step.Pack, step.Method, step.Path)
+		}
+		return nil
+
+	case "http":
+		status, hdrs, body, err := callHTTP(ctx, cfg, client, actorName, actor, step.Surface, step.Method, step.Path, step.Headers, step.Body)
+		if err != nil {
+			return err
+		}
+		return checkExpect(step.Expect, status, hdrs, body)
+
+	case "mcp":
+		allowed, status, body, err := callMCP(ctx, cfg, client, actorName, actor, step.Surface, step.Tool, step.Arguments)
+		if err != nil {
+			return err
+		}
+		if step.Expect != nil && step.Expect.Allow != nil && allowed != *step.Expect.Allow {
+			return fmt.Errorf("mcp tool %q allow=%v, want %v (body=%s)", step.Tool, allowed, *step.Expect.Allow, truncate(string(body), 200))
+		}
+		return checkExpect(step.Expect, status, nil, body)
+
+	case "parity":
+		if step.Left == nil || step.Right == nil {
+			return fmt.Errorf("parity step requires left and right")
+		}
+		leftAllowed, leftDetail, err := evalParitySide(ctx, cfg, client, actorName, actor, step.Left)
+		if err != nil {
+			return fmt.Errorf("left(%s): %w", step.Left.Surface, err)
+		}
+		rightAllowed, rightDetail, err := evalParitySide(ctx, cfg, client, actorName, actor, step.Right)
+		if err != nil {
+			return fmt.Errorf("right(%s): %w", step.Right.Surface, err)
+		}
+		if leftAllowed != rightAllowed {
+			return fmt.Errorf("parity mismatch: %s allow=%v (%s) vs %s allow=%v (%s)",
+				step.Left.Surface, leftAllowed, leftDetail,
+				step.Right.Surface, rightAllowed, rightDetail)
+		}
+		if step.Expect != nil && step.Expect.Allow != nil && leftAllowed != *step.Expect.Allow {
+			return fmt.Errorf("both surfaces returned allow=%v, want %v", leftAllowed, *step.Expect.Allow)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported step kind %q", step.Kind)
+	}
+}
+
+func evalParitySide(ctx context.Context, cfg *config.Config, client *http.Client, actorName string, actor config.ActorConfig, side *config.ParitySide) (bool, string, error) {
+	surf, ok := cfg.Surfaces[side.Surface]
+	if !ok {
+		return false, "", fmt.Errorf("unknown surface %q", side.Surface)
+	}
+	kind := side.Kind
+	if kind == "" {
+		kind = surf.Kind
+	}
+	if kind == "" {
+		kind = "http"
+	}
+	if kind == "mcp" {
+		allowed, status, body, err := callMCP(ctx, cfg, client, actorName, actor, side.Surface, side.Tool, side.Arguments)
+		if err != nil {
+			return false, "", err
+		}
+		return allowed, fmt.Sprintf("mcp status=%d body=%s", status, truncate(string(body), 120)), nil
+	}
+	status, _, body, err := callHTTP(ctx, cfg, client, actorName, actor, side.Surface, side.Method, side.Path, side.Headers, side.Body)
+	if err != nil {
+		return false, "", err
+	}
+	allowed := status >= 200 && status < 300
+	return allowed, fmt.Sprintf("http status=%d body=%s", status, truncate(string(body), 120)), nil
+}
+
+func callHTTP(ctx context.Context, cfg *config.Config, client *http.Client, actorName string, actor config.ActorConfig, surfaceName, method, reqPath string, extraHeaders map[string]string, body any) (int, http.Header, []byte, error) {
+	surf, ok := cfg.Surfaces[surfaceName]
+	if !ok {
+		return 0, nil, nil, fmt.Errorf("unknown surface %q", surfaceName)
+	}
+	if method == "" {
+		method = http.MethodGet
+	}
+	fullURL := strings.TrimRight(surf.BaseURL, "/") + "/" + strings.TrimLeft(renderActorString(reqPath, actorName, actor), "/")
+
+	var bodyReader io.Reader
+	if body != nil {
+		rendered := renderActorAny(body, actorName, actor)
+		b, err := json.Marshal(rendered)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), fullURL, bodyReader)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	applyHeaders(req, surf.Headers, actorName, actor)
+	applyHeaders(req, actor.Headers, actorName, actor)
+	if actor.Token != "" && req.Header.Get("Authorization") == "" {
+		req.Header.Set("Authorization", "Bearer "+actor.Token)
+	}
+	applyHeaders(req, extraHeaders, actorName, actor)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, respBody, nil
+}
+
+func callMCP(ctx context.Context, cfg *config.Config, client *http.Client, actorName string, actor config.ActorConfig, surfaceName, tool string, args map[string]any) (bool, int, []byte, error) {
+	surf, ok := cfg.Surfaces[surfaceName]
+	if !ok {
+		return false, 0, nil, fmt.Errorf("unknown surface %q", surfaceName)
+	}
+	rpcReq := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      tool,
+			"arguments": renderActorMap(args, actorName, actor),
+		},
+	}
+	b, _ := json.Marshal(rpcReq)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, surf.BaseURL, bytes.NewReader(b))
+	if err != nil {
+		return false, 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	applyHeaders(req, surf.Headers, actorName, actor)
+	applyHeaders(req, actor.Headers, actorName, actor)
+	if actor.Token != "" && req.Header.Get("Authorization") == "" {
+		req.Header.Set("Authorization", "Bearer "+actor.Token)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, 0, nil, err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, resp.StatusCode, respBody, nil
+	}
+	var rpcResp struct {
+		Error  any `json:"error"`
+		Result struct {
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(respBody, &rpcResp); err == nil {
+		if rpcResp.Error != nil || rpcResp.Result.IsError {
+			return false, resp.StatusCode, respBody, nil
+		}
+	}
+	return true, resp.StatusCode, respBody, nil
+}
+
+func checkExpect(exp *config.ExpectSpec, status int, hdrs http.Header, body []byte) error {
+	if exp == nil {
+		return nil
+	}
+	if exp.Status != nil && status != *exp.Status {
+		return fmt.Errorf("status=%d, want %d (body=%s)", status, *exp.Status, truncate(string(body), 160))
+	}
+	if len(exp.StatusIn) > 0 {
+		found := false
+		for _, s := range exp.StatusIn {
+			if s == status {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("status=%d, want one of %v", status, exp.StatusIn)
+		}
+	}
+	for k, want := range exp.Headers {
+		if hdrs == nil || !strings.Contains(hdrs.Get(k), want) {
+			got := ""
+			if hdrs != nil {
+				got = hdrs.Get(k)
+			}
+			return fmt.Errorf("header %q=%q, want substring %q", k, got, want)
+		}
+	}
+	if exp.Contains != "" && !strings.Contains(string(body), exp.Contains) {
+		return fmt.Errorf("body does not contain %q (got %s)", exp.Contains, truncate(string(body), 160))
+	}
+	if len(exp.JSON) > 0 {
+		var parsed map[string]any
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return fmt.Errorf("expected JSON object body: %w", err)
+		}
+		for path, want := range exp.JSON {
+			got, ok := lookupDot(parsed, path)
+			if !ok {
+				return fmt.Errorf("json path %q missing in response", path)
+			}
+			if fmt.Sprintf("%v", got) != fmt.Sprintf("%v", want) {
+				return fmt.Errorf("json path %q=%v, want %v", path, got, want)
+			}
+		}
+	}
+	return nil
+}
+
+func lookupDot(m map[string]any, dotted string) (any, bool) {
+	parts := strings.Split(dotted, ".")
+	var cur any = m
+	for _, p := range parts {
+		mp, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		v, exists := mp[p]
+		if !exists {
+			return nil, false
+		}
+		cur = v
+	}
+	return cur, true
+}
+
+var reActorTmpl = regexp.MustCompile(`\{\{\s*actor\.([a-zA-Z0-9_.-]+)\s*\}\}`)
+
+func renderActorString(s, actorName string, actor config.ActorConfig) string {
+	if !strings.Contains(s, "{{") {
+		return s
+	}
+	return reActorTmpl.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reActorTmpl.FindStringSubmatch(m)
+		if len(sub) < 2 {
+			return m
+		}
+		key := sub[1]
+		switch key {
+		case "name":
+			return actorName
+		case "plan":
+			return actor.Plan
+		case "role":
+			return actor.Role
+		case "tenant":
+			return actor.Tenant
+		case "token":
+			return actor.Token
+		}
+		if strings.HasPrefix(key, "vars.") {
+			return actor.Vars[strings.TrimPrefix(key, "vars.")]
+		}
+		return ""
+	})
+}
+
+func renderActorHeaders(m map[string]string, actorName string, actor config.ActorConfig) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = renderActorString(v, actorName, actor)
+	}
+	return out
+}
+
+func renderActorMap(m map[string]any, actorName string, actor config.ActorConfig) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = renderActorAny(v, actorName, actor)
+	}
+	return out
+}
+
+func renderActorAny(v any, actorName string, actor config.ActorConfig) any {
+	switch x := v.(type) {
+	case string:
+		return renderActorString(x, actorName, actor)
+	case map[string]any:
+		return renderActorMap(x, actorName, actor)
+	case []any:
+		res := make([]any, len(x))
+		for i, item := range x {
+			res[i] = renderActorAny(item, actorName, actor)
+		}
+		return res
+	default:
+		return v
+	}
+}
+
+func applyHeaders(req *http.Request, hdrs map[string]string, actorName string, actor config.ActorConfig) {
+	for k, v := range hdrs {
+		req.Header.Set(k, renderActorString(v, actorName, actor))
+	}
+}
+
+func truncate(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}

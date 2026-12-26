@@ -1,0 +1,58 @@
+{
+  // Declarative Cloudflare Workers Analytics Engine SQL API simulator pack
+  "name": "cf-analytics-engine",
+  "description": "Local Cloudflare Analytics Engine SQL endpoint simulator returning seeded rows.",
+  "tables": [
+    {
+      "name": "rows",
+      "columns": [
+        { "name": "id", "type": "TEXT", "primary_key": true },
+        { "name": "account_id", "type": "TEXT" },
+        { "name": "dataset", "type": "TEXT" },
+        { "name": "blob1", "type": "TEXT" },
+        { "name": "blob2", "type": "TEXT" },
+        { "name": "double1", "type": "REAL" },
+        { "name": "timestamp", "type": "TEXT" }
+      ],
+      "seed": [
+        {
+          "id": "ae_1",
+          "account_id": "acc_rig_local",
+          "dataset": "events",
+          "blob1": "dm_sent",
+          "blob2": "ig_9001",
+          "double1": 1.0,
+          "timestamp": "2026-01-01T00:00:00Z"
+        }
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/client/v4/accounts/:accountId/analytics_engine/sql",
+      "op": "select",
+      "table": "rows",
+      "where": { "account_id": "{{params.accountId}}" },
+      "response": {
+        "meta": [
+          { "name": "dataset", "type": "String" },
+          { "name": "blob1", "type": "String" },
+          { "name": "blob2", "type": "String" },
+          { "name": "double1", "type": "Float64" },
+          { "name": "timestamp", "type": "DateTime" }
+        ],
+        "data": "{{rows}}",
+        "rows": "{{rows_count}}"
+      }
+    }
+  ],
+  "faults": {
+    "unavailable": {
+      "description": "Return HTTP 503 for Analytics Engine SQL queries",
+      "match": { "method": "POST", "path": "/client/v4/accounts/:accountId/analytics_engine/sql" },
+      "status": 503,
+      "body": { "errors": [{ "code": 10000, "message": "Analytics Engine temporarily unavailable" }] }
+    }
+  }
+}
