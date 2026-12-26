@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/butttons/rig/internal/config"
@@ -120,4 +121,101 @@ func TestMatrixRunnerParityAndClustering(t *testing.T) {
 	}
 	_ = intPtr(200)
 	_ = boolPtr(true)
+}
+
+func TestRunnerSharedSimStateAndConnRefusedHint(t *testing.T) {
+	pack := &config.Pack{
+		Name: "items",
+		Tables: []config.TableSpec{
+			{
+				Name: "rows",
+				Columns: []config.ColumnSpec{
+					{Name: "id", Type: "TEXT", PrimaryKey: true},
+					{Name: "label", Type: "TEXT"},
+				},
+			},
+		},
+		Routes: []config.RouteSpec{
+			{Method: "GET", Path: "/items/:id", Op: "select", Table: "rows", Where: map[string]string{"id": "{{params.id}}"}, Single: true, NotFoundStatus: 404},
+		},
+	}
+	eng, err := sim.NewEngine([]*config.Pack{pack}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// 1. In-process sim.Engine: sim.seed + http surface:"sim" + sim.assert_ledger hit exact same state.
+	flow := &config.Flow{
+		ID: "sim.shared",
+		Steps: []config.StepSpec{
+			{
+				Kind:  "sim.seed",
+				Pack:  "items",
+				Table: "rows",
+				Rows:  []map[string]any{{"id": "x1", "label": "seeded"}},
+			},
+			{
+				Kind:    "http",
+				Surface: "sim",
+				Method:  "GET",
+				Path:    "/items/items/x1",
+				Expect:  &config.ExpectSpec{Status: intPtr(200), Contains: "seeded"},
+			},
+			{
+				Kind:   "sim.assert_ledger",
+				Pack:   "items",
+				Method: "GET",
+				Path:   "/items/x1",
+				Expect: &config.ExpectSpec{ExactCount: intPtr(1)},
+			},
+		},
+	}
+
+	rep, err := runner.Run(context.Background(), runner.Options{
+		Config: config.DefaultConfig(),
+		Flows:  []*config.Flow{flow},
+		Sim:    eng,
+	})
+	if err != nil {
+		t.Fatalf("Run in-process: %v", err)
+	}
+	if rep.Failed != 0 || rep.Passed != 1 {
+		t.Fatalf("expected shared in-process sim pass, got %+v", rep)
+	}
+
+	// 2. External SimBaseURL mode: sim.* routes via /_sim/* HTTP calls to the running server.
+	extSrv := httptest.NewServer(eng)
+	defer extSrv.Close()
+	repExt, err := runner.Run(context.Background(), runner.Options{
+		Config:     config.DefaultConfig(),
+		Flows:      []*config.Flow{flow},
+		SimBaseURL: extSrv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Run external sim: %v", err)
+	}
+	if repExt.Failed != 0 || repExt.Passed != 1 {
+		t.Fatalf("expected external SimBaseURL pass, got %+v", repExt)
+	}
+
+	// 3. Connection refused includes helpful `rig up` hint.
+	deadCfg := config.DefaultConfig()
+	deadCfg.Surfaces["api"] = config.SurfaceConfig{Kind: "http", BaseURL: "http://127.0.0.1:1"}
+	deadFlow := &config.Flow{
+		ID: "api.down",
+		Steps: []config.StepSpec{
+			{Kind: "http", Surface: "api", Method: "GET", Path: "/health"},
+		},
+	}
+	repDead, err := runner.Run(context.Background(), runner.Options{
+		Config: deadCfg,
+		Flows:  []*config.Flow{deadFlow},
+	})
+	if err != nil {
+		t.Fatalf("Run dead: %v", err)
+	}
+	if repDead.Failed != 1 || !strings.Contains(repDead.Results[0].RootCause, "rig up") {
+		t.Fatalf("expected connection refused hint mentioning `rig up`, got %+v", repDead.Results)
+	}
 }

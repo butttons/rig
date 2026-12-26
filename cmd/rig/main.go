@@ -566,24 +566,45 @@ func cmdRun(args []string) int {
 		flows = append(flows, fl)
 	}
 
-	packList, _, err := packs.LoadAll(cfg.Sim.PacksDir)
-	if err != nil {
-		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
-	}
-	eng, err := sim.NewEngine(packList, cfg.Sim.Secrets)
-	if err != nil {
-		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
-	}
-	defer eng.Close()
-
-	rep, err := runner.Run(context.Background(), runner.Options{
+	runOpts := runner.Options{
 		Config:      cfg,
 		Flows:       flows,
-		Sim:         eng,
 		FlowFilter:  *flowFilter,
 		ActorFilter: *actorFilter,
 		Concurrency: *concurrency,
-	})
+	}
+
+	// Avoid split-brain simulator state: if an external `rig sim` is already
+	// listening on cfg.Sim.Listen, route sim.* steps via /_sim/* HTTP calls to it.
+	// Otherwise, run an in-process sim.Engine (and runner clones + serves it per worker).
+	simBaseURL := ""
+	if cfg.Sim != nil && strings.TrimSpace(cfg.Sim.Listen) != "" {
+		candidate := "http://" + strings.TrimSpace(cfg.Sim.Listen)
+		probeClient := &http.Client{Timeout: 150 * time.Millisecond}
+		if resp, err := probeClient.Get(candidate + "/_sim/packs"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				simBaseURL = candidate
+			}
+		}
+	}
+
+	if simBaseURL != "" {
+		runOpts.SimBaseURL = simBaseURL
+	} else {
+		packList, _, err := packs.LoadAll(cfg.Sim.PacksDir)
+		if err != nil {
+			return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+		}
+		eng, err := sim.NewEngine(packList, cfg.Sim.Secrets)
+		if err != nil {
+			return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
+		}
+		defer eng.Close()
+		runOpts.Sim = eng
+	}
+
+	rep, err := runner.Run(context.Background(), runOpts)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "rig validate")
 	}
@@ -609,10 +630,21 @@ func cmdRun(args []string) int {
 		}
 	}
 	var next []string
+	hasConnRefused := false
+	for _, cl := range rep.Clusters {
+		if strings.Contains(cl.Signature, "connection refused") || strings.Contains(cl.Signature, "ECONNREFUSED") {
+			hasConnRefused = true
+			break
+		}
+	}
 	if rep.Visual != nil && (rep.Visual.Changed > 0 || rep.Visual.NewFrames > 0 || rep.Visual.InvariantErrs > 0) {
 		next = append(next, "rig diff --open", "rig bless")
 	} else if len(rep.Clusters) > 0 {
-		next = append(next, rep.Clusters[0].Repro)
+		if hasConnRefused {
+			next = append(next, "rig up", rep.Clusters[0].Repro)
+		} else {
+			next = append(next, rep.Clusters[0].Repro)
+		}
 	} else {
 		next = append(next, "rig validate", "rig guide flows")
 	}

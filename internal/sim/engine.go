@@ -363,7 +363,12 @@ func (e *Engine) TriggerWebhook(ctx context.Context, packName, signerName, targe
 			return 0, nil, "", "", err
 		}
 	} else if len(p.Signers) > 0 {
-		return 0, nil, "", "", fmt.Errorf("unknown signer %q in pack %q", signerName, packName)
+		valid := make([]string, 0, len(p.Signers))
+		for name := range p.Signers {
+			valid = append(valid, name)
+		}
+		sort.Strings(valid)
+		return 0, nil, "", "", fmt.Errorf("unknown signer %q in pack %q (valid: %s)", signerName, packName, strings.Join(valid, ", "))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(bodyBytes))
@@ -533,12 +538,18 @@ func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
 
 	case "/_sim/packs":
 		e.mu.Lock()
+		type routeSummary struct {
+			Method string `json:"method"`
+			Path   string `json:"path"`
+			Op     string `json:"op"`
+		}
 		type packSummary struct {
-			Name        string   `json:"name"`
-			Description string   `json:"description,omitempty"`
-			Routes      int      `json:"routes"`
-			Tables      int      `json:"tables"`
-			Faults      []string `json:"faults,omitempty"`
+			Name        string         `json:"name"`
+			Description string         `json:"description,omitempty"`
+			Routes      []routeSummary `json:"routes"`
+			Tables      []string       `json:"tables,omitempty"`
+			Signers     []string       `json:"signers,omitempty"`
+			Faults      []string       `json:"faults,omitempty"`
 		}
 		out := make([]packSummary, 0, len(e.packOrder))
 		for _, name := range e.packOrder {
@@ -548,11 +559,34 @@ func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
 				fnames = append(fnames, fn)
 			}
 			sort.Strings(fnames)
+			var snames []string
+			for sn := range p.Signers {
+				snames = append(snames, sn)
+			}
+			sort.Strings(snames)
+			var tnames []string
+			for _, t := range p.Tables {
+				tnames = append(tnames, t.Name)
+			}
+			sort.Strings(tnames)
+			rs := make([]routeSummary, 0, len(p.Routes))
+			for _, rt := range p.Routes {
+				fullPath := rt.Path
+				if p.BasePath != "" && !strings.HasPrefix(fullPath, p.BasePath) {
+					fullPath = strings.TrimRight(p.BasePath, "/") + "/" + strings.TrimLeft(rt.Path, "/")
+				}
+				rs = append(rs, routeSummary{
+					Method: strings.ToUpper(rt.Method),
+					Path:   fullPath,
+					Op:     rt.Op,
+				})
+			}
 			out = append(out, packSummary{
 				Name:        p.Name,
 				Description: p.Description,
-				Routes:      len(p.Routes),
-				Tables:      len(p.Tables),
+				Routes:      rs,
+				Tables:      tnames,
+				Signers:     snames,
 				Faults:      fnames,
 			})
 		}

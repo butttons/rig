@@ -186,10 +186,52 @@ func TestSSEAndHTTPControlPlane(t *testing.T) {
 	}
 	var out struct {
 		Packs []struct {
-			Name string `json:"name"`
+			Name   string   `json:"name"`
+			Tables []string `json:"tables"`
+			Routes []struct {
+				Method string `json:"method"`
+				Path   string `json:"path"`
+				Op     string `json:"op"`
+			} `json:"routes"`
+			Signers []string `json:"signers"`
 		} `json:"packs"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || len(out.Packs) != 1 || out.Packs[0].Name != "stream" {
 		t.Fatalf("unexpected /_sim/packs output: %s", rec.Body.String())
+	}
+	if len(out.Packs[0].Routes) != 1 || out.Packs[0].Routes[0].Method != "GET" || out.Packs[0].Routes[0].Op != "sse" {
+		t.Fatalf("expected route metadata in /_sim/packs, got %+v", out.Packs[0].Routes)
+	}
+}
+
+func TestUnknownSignerListsValidSigners(t *testing.T) {
+	p := &config.Pack{
+		Name: "hooks",
+		Signers: map[string]config.SignerSpec{
+			"meta":   {Format: "meta", Header: "X-Hub-Signature-256", DefaultSecret: "s1"},
+			"stripe": {Format: "stripe", Header: "Stripe-Signature", DefaultSecret: "s2"},
+		},
+		Routes: []config.RouteSpec{
+			{Method: "GET", Path: "/ok", Op: "static", Response: map[string]any{"ok": true}},
+		},
+	}
+	eng, err := sim.NewEngine([]*config.Pack{p}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	_, _, _, _, err = eng.TriggerWebhook(context.Background(), "hooks", "bogus", "http://127.0.0.1:9999/wh", map[string]any{"a": 1}, nil)
+	if err == nil {
+		t.Fatal("expected error for unknown signer")
+	}
+	if !strings.Contains(err.Error(), "meta") || !strings.Contains(err.Error(), "stripe") {
+		t.Fatalf("expected valid signer names in error, got: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	eng.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_sim/packs", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"signers":["meta","stripe"]`) {
+		t.Fatalf("expected signers in /_sim/packs, got: %s", rec.Body.String())
 	}
 }

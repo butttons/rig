@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -24,9 +26,10 @@ import (
 type Options struct {
 	Config      *config.Config
 	Flows       []*config.Flow
-	Sim         *sim.Engine    // optional in-process simulator (cloned per worker for <1ms isolation)
-	Browser     *cdp.Browser   // optional pre-launched Chromium instance (auto-launched if nil and any flow uses cdp.*)
-	Visual      *visual.Store  // optional visual diff store (defaults to rig/baselines & .rig/out)
+	Sim         *sim.Engine   // optional in-process simulator (cloned per worker for <1ms isolation)
+	SimBaseURL  string        // optional external running simulator URL (routes sim.* via /_sim/* HTTP)
+	Browser     *cdp.Browser  // optional pre-launched Chromium instance (auto-launched if nil and any flow uses cdp.*)
+	Visual      *visual.Store // optional visual diff store (defaults to rig/baselines & .rig/out)
 	FlowFilter  string
 	ActorFilter string
 	Concurrency int
@@ -147,21 +150,28 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			defer wg.Done()
 
 			var localSim *sim.Engine
+			var localSimSrv *httptest.Server
 			var baseSnap string
+			workerCfg := cfg
 			if opts.Sim != nil {
 				var err error
 				localSim, err = opts.Sim.Clone()
 				if err == nil {
+					localSimSrv = httptest.NewServer(localSim)
+					defer localSimSrv.Close()
 					defer localSim.Close()
 					baseSnap, _ = localSim.Snapshot()
+					workerCfg = cloneConfigWithSimSurface(cfg, localSimSrv.URL)
 				}
+			} else if opts.SimBaseURL != "" {
+				workerCfg = cloneConfigWithSimSurface(cfg, opts.SimBaseURL)
 			}
 
 			for idx := range jobs {
 				if localSim != nil && baseSnap != "" {
 					_ = localSim.Restore(baseSnap)
 				}
-				results[idx] = runOne(ctx, cfg, client, localSim, browser, browserLaunchErr, visStore, items[idx])
+				results[idx] = runOne(ctx, workerCfg, client, localSim, opts.SimBaseURL, browser, browserLaunchErr, visStore, items[idx])
 			}
 		}()
 	}
@@ -237,7 +247,7 @@ func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilt
 	return items
 }
 
-func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, browser *cdp.Browser, browserLaunchErr error, visStore *visual.Store, item workItem) CaseResult {
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, visStore *visual.Store, item workItem) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		FlowID: item.flow.ID,
@@ -286,7 +296,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 			}
 			ui = pg
 		}
-		if err := execStep(ctx, cfg, client, localSim, ui, visStore, item.flow.ID, item.actorName, item.actor, step); err != nil {
+		if err := execStep(ctx, cfg, client, localSim, simBaseURL, ui, visStore, item.flow.ID, item.actorName, item.actor, step); err != nil {
 			res.Passed = false
 			res.FailedAt = stepLabel
 			res.RootCause = err.Error()
@@ -298,50 +308,90 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 	return res
 }
 
-func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, ui driver.UIDriver, visStore *visual.Store, flowID, actorName string, actor config.ActorConfig, step config.StepSpec) error {
+func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, ui driver.UIDriver, visStore *visual.Store, flowID, actorName string, actor config.ActorConfig, step config.StepSpec) error {
 	switch step.Kind {
 	case "sim.seed":
-		if localSim == nil {
-			return fmt.Errorf("sim.seed requires an active simulator")
-		}
 		rows := make([]map[string]any, len(step.Rows))
 		for i, r := range step.Rows {
 			rows[i] = renderActorMap(r, actorName, actor)
 		}
-		return localSim.Seed(step.Pack, step.Table, rows)
+		if localSim != nil {
+			return localSim.Seed(step.Pack, step.Table, rows)
+		}
+		if simBaseURL != "" {
+			return postSimControl(ctx, client, simBaseURL, "/_sim/seed", map[string]any{
+				"pack":  step.Pack,
+				"table": step.Table,
+				"rows":  rows,
+			}, nil)
+		}
+		return fmt.Errorf("sim.seed requires an active simulator (start `rig sim` or `rig up`)")
 
 	case "sim.fault":
-		if localSim == nil {
-			return fmt.Errorf("sim.fault requires an active simulator")
+		if localSim != nil {
+			return localSim.SetFault(step.Pack, step.Fault, step.Clear, 0)
 		}
-		return localSim.SetFault(step.Pack, step.Fault, step.Clear, 0)
+		if simBaseURL != "" {
+			return postSimControl(ctx, client, simBaseURL, "/_sim/fault", map[string]any{
+				"pack":  step.Pack,
+				"fault": step.Fault,
+				"clear": step.Clear,
+				"count": 0,
+			}, nil)
+		}
+		return fmt.Errorf("sim.fault requires an active simulator (start `rig sim` or `rig up`)")
 
 	case "sim.webhook":
-		if localSim == nil {
-			return fmt.Errorf("sim.webhook requires an active simulator")
-		}
 		target := renderActorString(step.Target, actorName, actor)
 		payload := renderActorAny(step.Payload, actorName, actor)
 		hdrs := renderActorHeaders(step.Headers, actorName, actor)
-		status, body, _, _, err := localSim.TriggerWebhook(ctx, step.Pack, step.Signer, target, payload, hdrs)
-		if err != nil {
-			return err
+		if localSim != nil {
+			status, body, _, _, err := localSim.TriggerWebhook(ctx, step.Pack, step.Signer, target, payload, hdrs)
+			if err != nil {
+				return err
+			}
+			return checkExpect(step.Expect, status, nil, body)
 		}
-		return checkExpect(step.Expect, status, nil, body)
+		if simBaseURL != "" {
+			var res struct {
+				Status       int    `json:"status"`
+				ResponseBody string `json:"response_body"`
+			}
+			if err := postSimControl(ctx, client, simBaseURL, "/_sim/webhook", map[string]any{
+				"pack":    step.Pack,
+				"signer":  step.Signer,
+				"target":  target,
+				"payload": payload,
+				"headers": hdrs,
+			}, &res); err != nil {
+				return err
+			}
+			return checkExpect(step.Expect, res.Status, nil, []byte(res.ResponseBody))
+		}
+		return fmt.Errorf("sim.webhook requires an active simulator (start `rig sim` or `rig up`)")
 
 	case "sim.assert_ledger":
-		if localSim == nil {
-			return fmt.Errorf("sim.assert_ledger requires an active simulator")
+		pathFilter := renderActorString(step.Path, actorName, actor)
+		var count int
+		if localSim != nil {
+			count = len(localSim.Ledger(step.Pack, step.Method, pathFilter))
+		} else if simBaseURL != "" {
+			var err error
+			count, err = getSimLedgerCount(ctx, client, simBaseURL, step.Pack, step.Method, pathFilter)
+			if err != nil {
+				return err
+			}
+		} else {
+			return fmt.Errorf("sim.assert_ledger requires an active simulator (start `rig sim` or `rig up`)")
 		}
-		entries := localSim.Ledger(step.Pack, step.Method, renderActorString(step.Path, actorName, actor))
 		if step.Expect != nil {
-			if step.Expect.ExactCount != nil && len(entries) != *step.Expect.ExactCount {
-				return fmt.Errorf("ledger count=%d, want exact %d (pack=%s method=%s path=%s)", len(entries), *step.Expect.ExactCount, step.Pack, step.Method, step.Path)
+			if step.Expect.ExactCount != nil && count != *step.Expect.ExactCount {
+				return fmt.Errorf("ledger count=%d, want exact %d (pack=%s method=%s path=%s)", count, *step.Expect.ExactCount, step.Pack, step.Method, step.Path)
 			}
-			if step.Expect.MinCount != nil && len(entries) < *step.Expect.MinCount {
-				return fmt.Errorf("ledger count=%d, want >= %d (pack=%s method=%s path=%s)", len(entries), *step.Expect.MinCount, step.Pack, step.Method, step.Path)
+			if step.Expect.MinCount != nil && count < *step.Expect.MinCount {
+				return fmt.Errorf("ledger count=%d, want >= %d (pack=%s method=%s path=%s)", count, *step.Expect.MinCount, step.Pack, step.Method, step.Path)
 			}
-		} else if len(entries) == 0 {
+		} else if count == 0 {
 			return fmt.Errorf("expected at least 1 ledger entry for pack=%s method=%s path=%s", step.Pack, step.Method, step.Path)
 		}
 		return nil
@@ -551,7 +601,7 @@ func callHTTP(ctx context.Context, cfg *config.Config, client *http.Client, acto
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, annotateConnRefused(surfaceName, err)
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
@@ -586,7 +636,7 @@ func callMCP(ctx context.Context, cfg *config.Config, client *http.Client, actor
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, 0, nil, err
+		return false, 0, nil, annotateConnRefused(surfaceName, err)
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
@@ -756,4 +806,99 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+func cloneConfigWithSimSurface(cfg *config.Config, simURL string) *config.Config {
+	cp := *cfg
+	surfs := make(map[string]config.SurfaceConfig, len(cfg.Surfaces)+1)
+	for k, v := range cfg.Surfaces {
+		surfs[k] = v
+	}
+	existing := surfs["sim"]
+	existing.BaseURL = strings.TrimRight(simURL, "/")
+	if existing.Kind == "" {
+		existing.Kind = "http"
+	}
+	surfs["sim"] = existing
+	cp.Surfaces = surfs
+	return &cp
+}
+
+func postSimControl(ctx context.Context, client *http.Client, baseURL, path string, payload any, out any) error {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return annotateConnRefused("sim", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 400 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &errObj) == nil && errObj.Error != "" {
+			return fmt.Errorf("%s", errObj.Error)
+		}
+		return fmt.Errorf("sim %s returned HTTP %d: %s", path, resp.StatusCode, truncate(string(body), 160))
+	}
+	if out != nil {
+		return json.Unmarshal(body, out)
+	}
+	return nil
+}
+
+func getSimLedgerCount(ctx context.Context, client *http.Client, baseURL, pack, method, pathContains string) (int, error) {
+	q := url.Values{}
+	if pack != "" {
+		q.Set("pack", pack)
+	}
+	if method != "" {
+		q.Set("method", method)
+	}
+	if pathContains != "" {
+		q.Set("path", pathContains)
+	}
+	u := strings.TrimRight(baseURL, "/") + "/_sim/ledger"
+	if enc := q.Encode(); enc != "" {
+		u += "?" + enc
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, annotateConnRefused("sim", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 400 {
+		return 0, fmt.Errorf("sim /_sim/ledger returned HTTP %d: %s", resp.StatusCode, truncate(string(body), 160))
+	}
+	var res struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return 0, err
+	}
+	return res.Count, nil
+}
+
+func annotateConnRefused(surface string, err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "ECONNREFUSED") {
+		return fmt.Errorf("%w (hint: surface %q is unreachable — start local services or run `rig up`)", err, surface)
+	}
+	return err
 }
