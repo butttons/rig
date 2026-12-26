@@ -118,7 +118,7 @@ func TestHeadlessChromiumIntegration(t *testing.T) {
 	if err := page.AssertVisible(ctx, "#heading"); err != nil {
 		t.Fatalf("AssertVisible #heading: %v", err)
 	}
-	if err := page.Fill(ctx, "#name", "Yash"); err != nil {
+	if err := page.Fill(ctx, "#name", "Alice"); err != nil {
 		t.Fatalf("Fill #name: %v", err)
 	}
 	if err := page.Click(ctx, "#go"); err != nil {
