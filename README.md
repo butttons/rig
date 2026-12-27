@@ -163,7 +163,7 @@ Use `X-Rig-Namespace: <ns>` to isolate simulator state, faults, and ledger per n
 - **Compact piped output + `--json`:** Automatically switches to terse output when stdout is not a TTY; pass `--json` for machine-readable reports.
 - **Bounded stdout:** Head+tail line truncation protects agent context windows by default; pass `--full` to disable.
 - **Self-teaching errors:** Failures print exact runnable fix commands (`fix: ...`) to stderr.
-- **Universal browser invariants:** `cdp.visit` and `cdp.check_invariants` automatically check `no-console-error`, `no-5xx`, `no-external-request`, `no-horizontal-overflow`, and `popovers-in-viewport`.
+- **Universal browser invariants:** `cdp.visit` and `cdp.check_invariants` automatically check `no-console-error`, `no-5xx`, `no-external-request`, `no-network-error`, `no-horizontal-overflow`, `popovers-in-viewport`, and `no-blank-screen` (opt out per step via `ignore_invariants`).
 
 ## Architecture
 

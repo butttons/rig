@@ -243,10 +243,11 @@ type StepSpec struct {
 	LocalStorage   map[string]string `json:"local_storage,omitempty"`
 	SessionStorage map[string]string `json:"session_storage,omitempty"`
 	Cookies        []CookieSpec      `json:"cookies,omitempty"`
-	Viewport       *ViewportSpec     `json:"viewport,omitempty"`
-	ColorScheme    string            `json:"color_scheme,omitempty"`
-	AllowExternal  bool              `json:"allow_external,omitempty"`
-	State          string            `json:"state,omitempty"`
+	Viewport         *ViewportSpec     `json:"viewport,omitempty"`
+	ColorScheme      string            `json:"color_scheme,omitempty"`
+	AllowExternal    bool              `json:"allow_external,omitempty"`
+	IgnoreInvariants []string          `json:"ignore_invariants,omitempty"`
+	State            string            `json:"state,omitempty"`
 	FullPage       bool              `json:"full_page,omitempty"`
 	Tolerance      *uint8            `json:"tolerance,omitempty"`
 	Masks          []MaskSpec        `json:"masks,omitempty"`

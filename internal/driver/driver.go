@@ -20,9 +20,10 @@ type Rect struct {
 
 // VisitOptions configures a navigation call.
 type VisitOptions struct {
-	Viewport      *Viewport `json:"viewport,omitempty"`
-	ColorScheme   string    `json:"color_scheme,omitempty"` // "light" or "dark"
-	AllowExternal bool      `json:"allow_external,omitempty"`
+	Viewport         *Viewport `json:"viewport,omitempty"`
+	ColorScheme      string    `json:"color_scheme,omitempty"` // "light" or "dark"
+	AllowExternal    bool      `json:"allow_external,omitempty"`
+	IgnoreInvariants []string  `json:"ignore_invariants,omitempty"`
 }
 
 // ScreenshotOptions configures screenshot capture.

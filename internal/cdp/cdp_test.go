@@ -2,6 +2,9 @@ package cdp
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -501,5 +504,361 @@ func TestBrowserDriverVerbs(t *testing.T) {
 	gotCookie, err := page.Eval(ctx, `document.cookie`)
 	if err != nil || !strings.Contains(gotCookie.(string), "rig_sid=sid_123") {
 		t.Fatalf("document.cookie = %#v (err=%v), want rig_sid=sid_123", gotCookie, err)
+	}
+}
+
+func TestCheckBlankScreen(t *testing.T) {
+	cases := []struct {
+		name        string
+		textLen     int
+		mediaCount  int
+		bodyHeight  float64
+		emptyRoot   string
+		wantContain string
+	}{
+		{
+			name:       "real content passes",
+			textLen:    42,
+			mediaCount: 0,
+			bodyHeight: 200,
+		},
+		{
+			name:       "media-only canvas or svg passes",
+			textLen:    0,
+			mediaCount: 1,
+			bodyHeight: 120,
+		},
+		{
+			name:        "empty body fails",
+			textLen:     0,
+			mediaCount:  0,
+			bodyHeight:  0,
+			wantContain: "0 visible text chars",
+		},
+		{
+			name:        "empty #app root fails with selector",
+			textLen:     0,
+			mediaCount:  0,
+			bodyHeight:  0,
+			emptyRoot:   "#app",
+			wantContain: "#app has 0 children",
+		},
+		{
+			name:        "empty #root even with sibling text fails",
+			textLen:     12,
+			mediaCount:  0,
+			bodyHeight:  100,
+			emptyRoot:   "#root",
+			wantContain: "#root has 0 children",
+		},
+		{
+			name:        "tiny body height fails",
+			textLen:     10,
+			mediaCount:  0,
+			bodyHeight:  18,
+			wantContain: "body height 18px < 40px",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkBlankScreen(tc.textLen, tc.mediaCount, tc.bodyHeight, tc.emptyRoot)
+			if tc.wantContain == "" {
+				if got != "" {
+					t.Fatalf("checkBlankScreen() = %q, want empty", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.wantContain) {
+				t.Fatalf("checkBlankScreen() = %q, want substring %q", got, tc.wantContain)
+			}
+		})
+	}
+}
+
+func TestNetworkLoadingFailedEventHandling(t *testing.T) {
+	p := &Page{
+		loadCh: make(chan struct{}, 4),
+		domCh:  make(chan struct{}, 4),
+	}
+
+	sendReq := func(id, method, u string) {
+		raw, _ := json.Marshal(map[string]any{
+			"requestId": id,
+			"request": map[string]any{
+				"method": method,
+				"url":    u,
+			},
+		})
+		p.handleEvent("Network.requestWillBeSent", raw)
+	}
+	sendFail := func(id, errText string, canceled bool, blockedReason string) {
+		raw, _ := json.Marshal(map[string]any{
+			"requestId":     id,
+			"errorText":     errText,
+			"canceled":      canceled,
+			"blockedReason": blockedReason,
+		})
+		p.handleEvent("Network.loadingFailed", raw)
+	}
+
+	// 1. DNS failure -> caught.
+	sendReq("r1", "GET", "https://api.example.invalid/v1/auth/me")
+	sendFail("r1", "net::ERR_NAME_NOT_RESOLVED", false, "")
+
+	// 2. CORS / generic failure -> caught.
+	sendReq("r2", "POST", "http://127.0.0.1:9999/api/data")
+	sendFail("r2", "net::ERR_FAILED", false, "")
+
+	// 3. Connection refused -> caught.
+	sendReq("r3", "GET", "http://127.0.0.1:1/health")
+	sendFail("r3", "net::ERR_CONNECTION_REFUSED", false, "")
+
+	// 4. SSL / timeout -> caught.
+	sendReq("r4", "GET", "https://tls.example.invalid/ping")
+	sendFail("r4", "net::ERR_SSL_PROTOCOL_ERROR", false, "")
+	sendReq("r5", "GET", "https://slow.example.invalid/ping")
+	sendFail("r5", "net::ERR_TIMED_OUT", false, "")
+
+	// 5. Benign canceled abort (navigation / AbortController / SSE close) -> ignored.
+	sendReq("r6", "GET", "http://127.0.0.1:8080/events")
+	sendFail("r6", "net::ERR_ABORTED", true, "")
+
+	// 6. Ad/analytics blocker -> ignored.
+	sendReq("r7", "GET", "https://analytics.example.invalid/track.js")
+	sendFail("r7", "net::ERR_BLOCKED_BY_CLIENT", false, "")
+
+	// 7. Devtools inspector block -> ignored.
+	sendReq("r8", "GET", "http://127.0.0.1:8080/blocked")
+	sendFail("r8", "net::ERR_FAILED", false, "inspector")
+
+	p.mu.Lock()
+	errs := append([]string(nil), p.networkErrors...)
+	p.mu.Unlock()
+
+	if len(errs) != 5 {
+		t.Fatalf("got %d networkErrors (%v), want 5", len(errs), errs)
+	}
+	wantFirst := "GET https://api.example.invalid/v1/auth/me failed (net::ERR_NAME_NOT_RESOLVED)"
+	if errs[0] != wantFirst {
+		t.Errorf("errs[0] = %q, want %q", errs[0], wantFirst)
+	}
+	wantSecond := "POST http://127.0.0.1:9999/api/data failed (net::ERR_FAILED)"
+	if errs[1] != wantSecond {
+		t.Errorf("errs[1] = %q, want %q", errs[1], wantSecond)
+	}
+
+	p.ResetEvents()
+	p.mu.Lock()
+	afterReset := len(p.networkErrors)
+	afterReqReset := len(p.requests)
+	p.mu.Unlock()
+	if afterReset != 0 || afterReqReset != 0 {
+		t.Fatalf("ResetEvents did not clear networkErrors (%d) or requests (%d)", afterReset, afterReqReset)
+	}
+}
+
+func TestFilterInvariantFailures(t *testing.T) {
+	in := []driver.InvariantFailure{
+		{Rule: "no-blank-screen", Message: "empty"},
+		{Rule: "no-network-error", Message: "failed"},
+		{Rule: "no-5xx", Message: "500"},
+	}
+	got := filterInvariantFailures(in, []string{"no-blank-screen", "no-network-error"})
+	if len(got) != 1 || got[0].Rule != "no-5xx" {
+		t.Fatalf("filterInvariantFailures() = %+v, want only no-5xx", got)
+	}
+}
+
+func TestBlankScreenAndNetworkErrorInvariants(t *testing.T) {
+	if _, err := DiscoverChrome(); err != nil {
+		t.Skipf("no local Chrome/Chromium installed: %v", err)
+	}
+
+	// Reserve and immediately close a loopback TCP port so fetches to it deterministically fail with ERR_CONNECTION_REFUSED.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	// Second loopback origin without CORS headers so cross-origin fetch() fails with CORS (net::ERR_FAILED).
+	corsTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer corsTarget.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/blank-empty", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Blank</title></head><body></body></html>`))
+	})
+	mux.HandleFunc("/blank-app-root", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Empty SPA</title></head><body><div id="app"></div></body></html>`))
+	})
+	mux.HandleFunc("/blank-tiny", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Tiny</title></head><body style="margin:0"><div style="height:20px">hi</div></body></html>`))
+	})
+	mux.HandleFunc("/media-only", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>SVG</title></head><body style="margin:0"><svg width="120" height="80"><rect width="120" height="80" fill="#2563eb"/></svg></body></html>`))
+	})
+	mux.HandleFunc("/net-conn-refused", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><title>ConnRefused</title></head><body><h1>App</h1><p>Loading API...</p><script>
+fetch("http://%s/api/ping").catch(() => { document.body.dataset.done = "1"; });
+</script></body></html>`, closedAddr)
+	})
+	mux.HandleFunc("/net-cors-failed", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><title>CORS</title></head><body><h1>App</h1><p>Loading cross-origin API...</p><script>
+fetch("%s/api/secret").catch(() => { document.body.dataset.done = "1"; });
+</script></body></html>`, corsTarget.URL)
+	})
+	mux.HandleFunc("/net-aborted", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Aborted</title></head><body><h1>App</h1><p>Intentional abort</p><script>
+const ac = new AbortController();
+fetch("/slow", { signal: ac.signal }).catch(() => { document.body.dataset.done = "1"; });
+setTimeout(() => ac.abort(), 10);
+</script></body></html>`))
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(5 * time.Second):
+		case <-r.Context().Done():
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	browser, err := Launch(ctx, Options{MaxTabs: 2})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	defer browser.Close()
+
+	page, err := browser.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("NewPage: %v", err)
+	}
+	defer page.Close()
+
+	hasRule := func(failures []driver.InvariantFailure, rule string) (driver.InvariantFailure, bool) {
+		for _, f := range failures {
+			if f.Rule == rule {
+				return f, true
+			}
+		}
+		return driver.InvariantFailure{}, false
+	}
+
+	// 1. Blank screens fail no-blank-screen.
+	for _, tc := range []struct {
+		path    string
+		wantSub string
+	}{
+		{"/blank-empty", "0 visible text chars"},
+		{"/blank-app-root", "#app has 0 children"},
+		{"/blank-tiny", "body height 20px < 40px"},
+	} {
+		res, err := page.Visit(ctx, srv.URL+tc.path, driver.VisitOptions{
+			Viewport: &driver.Viewport{Width: 1280, Height: 800},
+		})
+		if err != nil {
+			t.Fatalf("Visit %s: %v", tc.path, err)
+		}
+		f, ok := hasRule(res.Failures, "no-blank-screen")
+		if !ok {
+			t.Fatalf("expected no-blank-screen on %s, got %+v", tc.path, res.Failures)
+		}
+		if !strings.Contains(f.Message, tc.wantSub) {
+			t.Errorf("%s message = %q, want substring %q", tc.path, f.Message, tc.wantSub)
+		}
+	}
+
+	// 2. Visible SVG with height >= 40 passes no-blank-screen.
+	mediaRes, err := page.Visit(ctx, srv.URL+"/media-only", driver.VisitOptions{
+		Viewport: &driver.Viewport{Width: 1280, Height: 800},
+	})
+	if err != nil {
+		t.Fatalf("Visit /media-only: %v", err)
+	}
+	if len(mediaRes.Failures) != 0 {
+		t.Fatalf("expected 0 failures on /media-only, got %+v", mediaRes.Failures)
+	}
+
+	// 3. Opt-out via IgnoreInvariants suppresses no-blank-screen.
+	optOutRes, err := page.Visit(ctx, srv.URL+"/blank-app-root", driver.VisitOptions{
+		Viewport:         &driver.Viewport{Width: 1280, Height: 800},
+		IgnoreInvariants: []string{"no-blank-screen"},
+	})
+	if err != nil {
+		t.Fatalf("Visit /blank-app-root opt-out: %v", err)
+	}
+	if len(optOutRes.Failures) != 0 {
+		t.Fatalf("expected 0 failures when ignoring no-blank-screen, got %+v", optOutRes.Failures)
+	}
+
+	// 4. Connection refused fetch triggers no-network-error.
+	if _, err := page.Visit(ctx, srv.URL+"/net-conn-refused", driver.VisitOptions{
+		Viewport: &driver.Viewport{Width: 1280, Height: 800},
+	}); err != nil {
+		t.Fatalf("Visit /net-conn-refused: %v", err)
+	}
+	if err := page.WaitFor(ctx, driver.WaitForOptions{Selector: `body[data-done="1"]`, State: "attached", TimeoutMS: 3000}); err != nil {
+		t.Fatalf("wait for /net-conn-refused fetch settle: %v", err)
+	}
+	connFails, err := page.CheckInvariants(ctx)
+	if err != nil {
+		t.Fatalf("CheckInvariants /net-conn-refused: %v", err)
+	}
+	if f, ok := hasRule(connFails, "no-network-error"); !ok {
+		t.Fatalf("expected no-network-error on /net-conn-refused, got %+v", connFails)
+	} else if !strings.Contains(f.Message, "ERR_CONNECTION_REFUSED") || !strings.Contains(f.Message, closedAddr) {
+		t.Errorf("unexpected no-network-error message: %q", f.Message)
+	}
+
+	// 5. Cross-origin CORS failure triggers no-network-error (net::ERR_FAILED).
+	if _, err := page.Visit(ctx, srv.URL+"/net-cors-failed", driver.VisitOptions{
+		Viewport: &driver.Viewport{Width: 1280, Height: 800},
+	}); err != nil {
+		t.Fatalf("Visit /net-cors-failed: %v", err)
+	}
+	if err := page.WaitFor(ctx, driver.WaitForOptions{Selector: `body[data-done="1"]`, State: "attached", TimeoutMS: 3000}); err != nil {
+		t.Fatalf("wait for /net-cors-failed fetch settle: %v", err)
+	}
+	corsFails, err := page.CheckInvariants(ctx)
+	if err != nil {
+		t.Fatalf("CheckInvariants /net-cors-failed: %v", err)
+	}
+	if f, ok := hasRule(corsFails, "no-network-error"); !ok {
+		t.Fatalf("expected no-network-error on /net-cors-failed, got %+v", corsFails)
+	} else if !strings.Contains(f.Message, "ERR_FAILED") || !strings.Contains(f.Message, corsTarget.URL) {
+		t.Errorf("unexpected CORS no-network-error message: %q", f.Message)
+	}
+
+	// 6. Benign AbortController cancellation does NOT trigger no-network-error.
+	if _, err := page.Visit(ctx, srv.URL+"/net-aborted", driver.VisitOptions{
+		Viewport: &driver.Viewport{Width: 1280, Height: 800},
+	}); err != nil {
+		t.Fatalf("Visit /net-aborted: %v", err)
+	}
+	if err := page.WaitFor(ctx, driver.WaitForOptions{Selector: `body[data-done="1"]`, State: "attached", TimeoutMS: 3000}); err != nil {
+		t.Fatalf("wait for /net-aborted fetch settle: %v", err)
+	}
+	abortFails, err := page.CheckInvariants(ctx)
+	if err != nil {
+		t.Fatalf("CheckInvariants /net-aborted: %v", err)
+	}
+	if f, ok := hasRule(abortFails, "no-network-error"); ok {
+		t.Fatalf("did not expect no-network-error for benign AbortController abort, got %+v", f)
 	}
 }

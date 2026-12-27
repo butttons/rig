@@ -207,12 +207,14 @@ Browser Verbs (BrowserDriver):
   - cdp.check_invariants Run layout & runtime invariants
   - cdp.screenshot     Capture PNG & diff against rig/baselines/<flow>/<state>.png (supports masks / mask_regions)
 
-Universal Invariants (checked automatically on cdp.visit & cdp.check_invariants):
+Universal Invariants (checked automatically on cdp.visit & cdp.check_invariants; opt out per step via ignore_invariants):
   - no-console-error      zero Runtime.exceptionThrown / console.error
   - no-5xx                zero HTTP >= 500 responses
-  - no-external-request   flags any non-loopback request (Law #1)
+  - no-external-request   flags any non-loopback request (Law #1; opt out with allow_external: true)
+  - no-network-error      zero failed network requests (DNS, CORS, TLS, timeout, connection refused; ignores benign canceled aborts & ERR_BLOCKED_BY_CLIENT)
   - no-horizontal-overflow document.documentElement.scrollWidth <= clientWidth
   - popovers-in-viewport  visible dialogs/menus/listboxes/radix poppers stay inside viewport
+  - no-blank-screen       non-empty rendered text or visible media, body height >= 40px, and non-empty #app/#root mount
 
 Visual Diffing & Recording:
   - Baselines: rig/baselines/<flow>/<state>.png

@@ -168,3 +168,34 @@ func TestValidateMoteV06VerbsAndMasks(t *testing.T) {
 		t.Fatalf("expected >=11 errors for invalid v0.6 mote flow, got %d: %v", len(errs), errs)
 	}
 }
+
+func TestValidateIgnoreInvariants(t *testing.T) {
+	valid := &Flow{
+		ID: "cdp.ignore.valid",
+		Steps: []StepSpec{
+			{
+				Kind:             "cdp.visit",
+				URL:              "http://127.0.0.1:3000/",
+				IgnoreInvariants: []string{"no-blank-screen", "no-network-error"},
+			},
+		},
+	}
+	if errs := ValidateFlow("ignore-valid.flow.jsonc", valid, nil); len(errs) != 0 {
+		t.Fatalf("expected 0 errors for valid ignore_invariants, got %v", errs)
+	}
+
+	invalid := &Flow{
+		ID: "cdp.ignore.invalid",
+		Steps: []StepSpec{
+			{
+				Kind:             "cdp.visit",
+				URL:              "http://127.0.0.1:3000/",
+				IgnoreInvariants: []string{"no-blank-screen", "not-a-real-rule"},
+			},
+		},
+	}
+	errs := ValidateFlow("ignore-invalid.flow.jsonc", invalid, nil)
+	if len(errs) != 1 || !strings.Contains(errs[0].Message, "unknown invariant") {
+		t.Fatalf("expected 1 unknown invariant error, got %v", errs)
+	}
+}

@@ -765,15 +765,17 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			}
 		}
 		vRes, err := ui.Visit(ctx, targetURL, driver.VisitOptions{
-			Viewport:      vp,
-			ColorScheme:   step.ColorScheme,
-			AllowExternal: step.AllowExternal,
+			Viewport:         vp,
+			ColorScheme:      step.ColorScheme,
+			AllowExternal:    step.AllowExternal,
+			IgnoreInvariants: step.IgnoreInvariants,
 		})
 		if err != nil {
 			return err
 		}
-		if len(vRes.Failures) > 0 {
-			return formatInvariantFailures(vRes.Failures)
+		failures := filterStepInvariants(vRes.Failures, step.IgnoreInvariants)
+		if len(failures) > 0 {
+			return formatInvariantFailures(failures)
 		}
 		return nil
 
@@ -791,6 +793,7 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		if err != nil {
 			return err
 		}
+		failures = filterStepInvariants(failures, step.IgnoreInvariants)
 		if len(failures) > 0 {
 			return formatInvariantFailures(failures)
 		}
@@ -801,6 +804,7 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		if err != nil {
 			return err
 		}
+		invs = filterStepInvariants(invs, step.IgnoreInvariants)
 		pngBytes, err := ui.Screenshot(ctx, driver.ScreenshotOptions{FullPage: step.FullPage})
 		if err != nil {
 			return err
@@ -1099,6 +1103,23 @@ func evalResultString(v any) string {
 		}
 		return fmt.Sprintf("%v", x)
 	}
+}
+
+func filterStepInvariants(failures []driver.InvariantFailure, ignore []string) []driver.InvariantFailure {
+	if len(failures) == 0 || len(ignore) == 0 {
+		return failures
+	}
+	skip := make(map[string]bool, len(ignore))
+	for _, r := range ignore {
+		skip[r] = true
+	}
+	out := make([]driver.InvariantFailure, 0, len(failures))
+	for _, f := range failures {
+		if !skip[f.Rule] {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func formatInvariantFailures(failures []driver.InvariantFailure) error {

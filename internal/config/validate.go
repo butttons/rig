@@ -54,6 +54,15 @@ var (
 	validScrollDirs      = map[string]bool{"": true, "up": true, "down": true, "left": true, "right": true, "top": true, "bottom": true, "refresh": true}
 	validButtons         = map[string]bool{"home": true, "back": true, "app_switcher": true, "rotate": true, "lock": true, "unlock": true}
 	validStatusBarAction = map[string]bool{"": true, "override": true, "clear": true, "list": true}
+	validInvariants      = map[string]bool{
+		"no-console-error":       true,
+		"no-5xx":                 true,
+		"no-external-request":    true,
+		"no-network-error":       true,
+		"no-horizontal-overflow": true,
+		"popovers-in-viewport":   true,
+		"no-blank-screen":        true,
+	}
 )
 
 // ValidateConfig validates a rig.jsonc Config.
@@ -380,6 +389,16 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.*, mote.*, ui.* (see `rig schema flow`)",
 			})
 			continue
+		}
+		for j, inv := range st.IgnoreInvariants {
+			if !validInvariants[inv] {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Pointer: fmt.Sprintf("%s/ignore_invariants/%d", ptr, j),
+					Message: fmt.Sprintf("unknown invariant %q", inv),
+					Hint:    "use one of: no-console-error, no-5xx, no-external-request, no-network-error, no-horizontal-overflow, popovers-in-viewport, no-blank-screen",
+				})
+			}
 		}
 		switch st.Kind {
 		case "sim.seed":

@@ -151,6 +151,22 @@
           },
           "color_scheme": { "type": "string", "enum": ["light", "dark", "no-preference"] },
           "allow_external": { "type": "boolean" },
+          "ignore_invariants": {
+            "type": "array",
+            "description": "Optional list of universal invariant rule names to opt out of on this step.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "no-console-error",
+                "no-5xx",
+                "no-external-request",
+                "no-network-error",
+                "no-horizontal-overflow",
+                "popovers-in-viewport",
+                "no-blank-screen"
+              ]
+            }
+          },
           "state": { "type": "string" },
           "full_page": { "type": "boolean" },
           "tolerance": { "type": "integer", "minimum": 0, "maximum": 255 },

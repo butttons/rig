@@ -26,6 +26,11 @@ var (
 	_ driver.BrowserDriver = (*Page)(nil)
 )
 
+type netRequest struct {
+	Method string
+	URL    string
+}
+
 // Page represents a single isolated incognito BrowserContext tab.
 type Page struct {
 	browser          *Browser
@@ -43,6 +48,8 @@ type Page struct {
 	consoleErrors   []string
 	serverErrors    []string
 	externalReqs    []string
+	networkErrors   []string
+	requests        map[string]netRequest
 	loadCh          chan struct{}
 	domCh           chan struct{}
 
@@ -150,19 +157,58 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 
 	case "Network.requestWillBeSent":
 		var ev struct {
-			Request struct {
-				URL string `json:"url"`
+			RequestID string `json:"requestId"`
+			Request   struct {
+				Method string `json:"method"`
+				URL    string `json:"url"`
 			} `json:"request"`
 		}
 		if json.Unmarshal(params, &ev) == nil {
 			p.mu.Lock()
-			allow := p.allowExternal
-			p.mu.Unlock()
-			if !allow && !IsLoopbackURL(ev.Request.URL) {
-				p.mu.Lock()
-				p.externalReqs = append(p.externalReqs, ev.Request.URL)
-				p.mu.Unlock()
+			if ev.RequestID != "" {
+				if p.requests == nil {
+					p.requests = make(map[string]netRequest)
+				}
+				p.requests[ev.RequestID] = netRequest{
+					Method: ev.Request.Method,
+					URL:    ev.Request.URL,
+				}
 			}
+			allow := p.allowExternal
+			if !allow && !IsLoopbackURL(ev.Request.URL) {
+				p.externalReqs = append(p.externalReqs, ev.Request.URL)
+			}
+			p.mu.Unlock()
+		}
+
+	case "Network.loadingFailed":
+		var ev struct {
+			RequestID     string `json:"requestId"`
+			ErrorText     string `json:"errorText"`
+			Canceled      bool   `json:"canceled"`
+			BlockedReason string `json:"blockedReason"`
+		}
+		if json.Unmarshal(params, &ev) == nil {
+			if ev.Canceled || isBenignNetworkError(ev.ErrorText, ev.BlockedReason) {
+				return
+			}
+			errText := strings.TrimSpace(ev.ErrorText)
+			if errText == "" {
+				errText = "network error"
+			}
+			p.mu.Lock()
+			req := p.requests[ev.RequestID]
+			var msg string
+			switch {
+			case req.Method != "" && req.URL != "":
+				msg = fmt.Sprintf("%s %s failed (%s)", req.Method, req.URL, errText)
+			case req.URL != "":
+				msg = fmt.Sprintf("%s failed (%s)", req.URL, errText)
+			default:
+				msg = fmt.Sprintf("request %s failed (%s)", ev.RequestID, errText)
+			}
+			p.networkErrors = append(p.networkErrors, msg)
+			p.mu.Unlock()
 		}
 
 	case "Network.responseReceived":
@@ -254,7 +300,7 @@ func (p *Page) StopRecording(ctx context.Context) ([]video.Frame, error) {
 	return frames, nil
 }
 
-// ResetEvents clears accumulated console, 5xx, and external-request events.
+// ResetEvents clears accumulated console, 5xx, network, and external-request events.
 func (p *Page) ResetEvents() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -262,6 +308,8 @@ func (p *Page) ResetEvents() {
 	p.consoleErrors = nil
 	p.serverErrors = nil
 	p.externalReqs = nil
+	p.networkErrors = nil
+	p.requests = nil
 	for {
 		select {
 		case <-p.loadCh:
@@ -430,6 +478,7 @@ func (p *Page) Visit(ctx context.Context, rawURL string, opts driver.VisitOption
 	if err != nil {
 		return nil, err
 	}
+	failures = filterInvariantFailures(failures, opts.IgnoreInvariants)
 
 	p.mu.Lock()
 	status := p.lastStatus
@@ -527,21 +576,54 @@ func (p *Page) AssertVisible(ctx context.Context, selector string) error {
 //   - no-console-error
 //   - no-5xx
 //   - no-external-request (unless AllowExternal was set on Visit)
+//   - no-network-error
 //   - no-horizontal-overflow
 //   - popovers-in-viewport
+//   - no-blank-screen
 func (p *Page) CheckInvariants(ctx context.Context) ([]driver.InvariantFailure, error) {
 	_, failures, err := p.checkInvariants(ctx, false)
 	return failures, err
 }
 
+func isBenignNetworkError(errorText, blockedReason string) bool {
+	if errorText == "net::ERR_BLOCKED_BY_CLIENT" {
+		return true
+	}
+	if blockedReason == "inspector" {
+		return true
+	}
+	return false
+}
+
+func filterInvariantFailures(failures []driver.InvariantFailure, ignore []string) []driver.InvariantFailure {
+	if len(failures) == 0 || len(ignore) == 0 {
+		return failures
+	}
+	skip := make(map[string]bool, len(ignore))
+	for _, r := range ignore {
+		skip[r] = true
+	}
+	out := make([]driver.InvariantFailure, 0, len(failures))
+	for _, f := range failures {
+		if !skip[f.Rule] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 func (p *Page) checkInvariants(ctx context.Context, awaitFrame bool) (string, []driver.InvariantFailure, error) {
 	var domCheck struct {
-		Title       string  `json:"title"`
-		ScrollWidth float64 `json:"scrollWidth"`
-		ClientWidth float64 `json:"clientWidth"`
-		InnerWidth  float64 `json:"innerWidth"`
-		InnerHeight float64 `json:"innerHeight"`
-		BadPopovers []struct {
+		Title             string  `json:"title"`
+		ScrollWidth       float64 `json:"scrollWidth"`
+		ClientWidth       float64 `json:"clientWidth"`
+		InnerWidth        float64 `json:"innerWidth"`
+		InnerHeight       float64 `json:"innerHeight"`
+		BodyTextLen       int     `json:"bodyTextLen"`
+		BodyHeight        float64 `json:"bodyHeight"`
+		VisibleMediaCount int     `json:"visibleMediaCount"`
+		EmptyRootSelector string  `json:"emptyRootSelector"`
+		BadPopovers       []struct {
 			Selector string  `json:"selector"`
 			Left     float64 `json:"left"`
 			Top      float64 `json:"top"`
@@ -551,6 +633,7 @@ func (p *Page) checkInvariants(ctx context.Context, awaitFrame bool) (string, []
 	}
 	const jsSync = `(() => {
 		const de = document.documentElement;
+		const body = document.body;
 		const iw = window.innerWidth;
 		const ih = window.innerHeight;
 		const bad = [];
@@ -570,12 +653,38 @@ func (p *Page) checkInvariants(ctx context.Context, awaitFrame bool) (string, []
 				});
 			}
 		}
+		const bodyTextLen = body ? (body.innerText || "").trim().length : 0;
+		const bodyHeight = body ? Math.round(body.getBoundingClientRect().height * 10) / 10 : 0;
+		let visibleMediaCount = 0;
+		if (body) {
+			for (const m of body.querySelectorAll("img, svg, canvas, video")) {
+				const cs = getComputedStyle(m);
+				if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) continue;
+				const r = m.getBoundingClientRect();
+				if (r.width > 0 && r.height > 0) {
+					visibleMediaCount++;
+					break;
+				}
+			}
+		}
+		let emptyRootSelector = "";
+		for (const id of ["app", "root"]) {
+			const rEl = document.getElementById(id);
+			if (rEl && rEl.childElementCount === 0 && (rEl.innerText || "").trim().length === 0) {
+				emptyRootSelector = "#" + id;
+				break;
+			}
+		}
 		return {
 			title: document.title || "",
 			scrollWidth: de ? de.scrollWidth : 0,
 			clientWidth: de ? de.clientWidth : 0,
 			innerWidth: iw,
 			innerHeight: ih,
+			bodyTextLen: bodyTextLen,
+			bodyHeight: bodyHeight,
+			visibleMediaCount: visibleMediaCount,
+			emptyRootSelector: emptyRootSelector,
 			badPopovers: bad
 		};
 	})()`
@@ -609,6 +718,12 @@ func (p *Page) checkInvariants(ctx context.Context, awaitFrame bool) (string, []
 			Detail:  u,
 		})
 	}
+	for _, msg := range p.networkErrors {
+		failures = append(failures, driver.InvariantFailure{
+			Rule:    "no-network-error",
+			Message: msg,
+		})
+	}
 	p.mu.Unlock()
 
 	if domCheck.ScrollWidth > domCheck.ClientWidth+1 {
@@ -624,8 +739,37 @@ func (p *Page) checkInvariants(ctx context.Context, awaitFrame bool) (string, []
 			Detail:  fmt.Sprintf("rect=(left=%.1f, top=%.1f, right=%.1f, bottom=%.1f)", bp.Left, bp.Top, bp.Right, bp.Bottom),
 		})
 	}
+	if blankMsg := checkBlankScreen(domCheck.BodyTextLen, domCheck.VisibleMediaCount, domCheck.BodyHeight, domCheck.EmptyRootSelector); blankMsg != "" {
+		failures = append(failures, driver.InvariantFailure{
+			Rule:    "no-blank-screen",
+			Message: blankMsg,
+		})
+	}
 
 	return domCheck.Title, failures, nil
+}
+
+func checkBlankScreen(bodyTextLen, visibleMediaCount int, bodyHeight float64, emptyRootSelector string) string {
+	isEmptyContent := bodyTextLen == 0 && visibleMediaCount == 0
+	isTinyBody := bodyHeight < 40
+	hasEmptyRoot := emptyRootSelector != ""
+	if !isEmptyContent && !isTinyBody && !hasEmptyRoot {
+		return ""
+	}
+	var reasons []string
+	if isEmptyContent {
+		reasons = append(reasons, "0 visible text chars")
+	}
+	if hasEmptyRoot {
+		reasons = append(reasons, fmt.Sprintf("%s has 0 children", emptyRootSelector))
+	}
+	if isEmptyContent && !hasEmptyRoot {
+		reasons = append(reasons, "0 visible media")
+	}
+	if isTinyBody {
+		reasons = append(reasons, fmt.Sprintf("body height %.0fpx < 40px", bodyHeight))
+	}
+	return fmt.Sprintf("page rendered empty (%s)", strings.Join(reasons, ", "))
 }
 
 // Screenshot captures a PNG screenshot of the current page.
