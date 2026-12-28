@@ -181,7 +181,7 @@ Use `X-Rig-Namespace: <ns>` to isolate simulator state, faults, and ledger per n
 | `internal/cdp` | Raw Go CDP client over RFC 6455 WebSocket with incognito `BrowserContext` isolation, async screencast recording, and Chrome discovery (`RIG_CHROME_BIN`) |
 | `internal/video` | Zero-temp-file MJPEG-to-MP4 (`ffmpeg` stdin pipe, `h264_videotoolbox` on macOS with `libx264 -preset ultrafast` fallback), pure-Go animated GIF encoder, parallel frame prep, cached title slates, and mixed-viewport suite reel stitching |
 | `internal/driver` | Shared `UIDriver` interface implemented by `internal/cdp` and `internal/mote` |
-| `internal/mote` | Optional mobile simulator driver shelling out to `mote` (`RIG_MOTE_BIN`) for iOS & Android |
+| `internal/mote` | Optional mobile simulator driver shelling out to `mote` (`RIG_MOTE_BIN`, `MOTE_SESSION`, `RIG_MOTE_DEVICE`) for iOS & Android |
 | `internal/visual` | PNG diffing, baseline store, and self-contained `.rig/out/diff.html` filmstrip generator |
 | `internal/guide` | Offline embedded documentation for `rig guide [topic]` |
 

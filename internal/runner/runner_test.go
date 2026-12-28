@@ -403,6 +403,8 @@ func makeRunnerPNG(t *testing.T, w, h int, topColor, bottomColor color.NRGBA) []
 }
 
 func TestRunnerMoteV06VerbsAndMaskRegions(t *testing.T) {
+	t.Setenv("MOTE_SESSION", "")
+	t.Setenv("RIG_MOTE_DEVICE", "")
 	tmp := t.TempDir()
 	logPath := filepath.Join(tmp, "mote.log")
 	basePNGPath := filepath.Join(tmp, "base.png")
@@ -510,6 +512,105 @@ esac
 			t.Errorf("expected %q in mote log:\n%s", want, logStr)
 		}
 	}
+}
+
+func TestRunnerMoteSessionEnvFallbackAndPrecedence(t *testing.T) {
+	writeFake := func(t *testing.T, dir, logPath string) string {
+		t.Helper()
+		bin := filepath.Join(dir, "fake-mote")
+		script := `#!/bin/sh
+echo "$*" >> "` + logPath + `"
+cmd="$1"
+shift
+case "$cmd" in
+  lease) echo '{"sessionId":"sess_leased"}' ;;
+  open|tap|fill|stop) echo '{"ok":true}' ;;
+  snapshot) echo '{"elements":[{"ref":"@e1","text":"Ready"}]}' ;;
+  *) echo "unexpected: $cmd" >&2; exit 1 ;;
+esac
+`
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return bin
+	}
+
+	flow := &config.Flow{
+		ID: "mobile.session-env",
+		Steps: []config.StepSpec{
+			{Kind: "mote.expect_visible", Selector: "Ready"},
+		},
+	}
+
+	t.Run("uses MOTE_SESSION when rig.jsonc session_id is empty", func(t *testing.T) {
+		tmp := t.TempDir()
+		logPath := filepath.Join(tmp, "mote.log")
+		fakeMote := writeFake(t, tmp, logPath)
+		t.Setenv("RIG_MOTE_BIN", fakeMote)
+		t.Setenv("MOTE_SESSION", "sess_env_runner")
+
+		cfg := config.DefaultConfig()
+		cfg.Driver = "mote"
+		cfg.Mote = &config.MoteConfig{Platform: "ios"}
+		cfg.Actors["default"] = config.ActorConfig{}
+
+		rep, err := runner.Run(context.Background(), runner.Options{
+			Config: cfg,
+			Flows:  []*config.Flow{flow},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if rep.Passed != 1 || rep.Failed != 0 {
+			t.Fatalf("expected 1 pass, got %+v", rep)
+		}
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logStr := string(logBytes)
+		if !strings.Contains(logStr, "snapshot sess_env_runner --full --json") {
+			t.Errorf("expected snapshot with sess_env_runner, got log:\n%s", logStr)
+		}
+		if strings.Contains(logStr, "lease ") || strings.Contains(logStr, "stop ") {
+			t.Errorf("external MOTE_SESSION should not lease or stop, got log:\n%s", logStr)
+		}
+	})
+
+	t.Run("rig.jsonc session_id takes precedence over MOTE_SESSION", func(t *testing.T) {
+		tmp := t.TempDir()
+		logPath := filepath.Join(tmp, "mote.log")
+		fakeMote := writeFake(t, tmp, logPath)
+		t.Setenv("RIG_MOTE_BIN", fakeMote)
+		t.Setenv("MOTE_SESSION", "sess_env_runner")
+
+		cfg := config.DefaultConfig()
+		cfg.Driver = "mote"
+		cfg.Mote = &config.MoteConfig{Platform: "ios", SessionID: "sess_config_runner"}
+		cfg.Actors["default"] = config.ActorConfig{}
+
+		rep, err := runner.Run(context.Background(), runner.Options{
+			Config: cfg,
+			Flows:  []*config.Flow{flow},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if rep.Passed != 1 || rep.Failed != 0 {
+			t.Fatalf("expected 1 pass, got %+v", rep)
+		}
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logStr := string(logBytes)
+		if !strings.Contains(logStr, "snapshot sess_config_runner --full --json") {
+			t.Errorf("expected snapshot with sess_config_runner, got log:\n%s", logStr)
+		}
+		if strings.Contains(logStr, "lease ") || strings.Contains(logStr, "stop ") {
+			t.Errorf("configured session_id should not lease or stop, got log:\n%s", logStr)
+		}
+	})
 }
 
 func TestHTTPOnlyFlowNotRecorded(t *testing.T) {

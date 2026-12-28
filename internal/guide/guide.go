@@ -288,7 +288,9 @@ rig.jsonc snippet:
   }
 
 Environment:
-  RIG_MOTE_BIN   Path to mote executable (default: mote on PATH)
+  RIG_MOTE_BIN     Path to mote executable (default: mote on PATH)
+  MOTE_SESSION     Fallback existing session ID when mote.session_id is empty (not stopped on Close)
+  RIG_MOTE_DEVICE  Optional device override without editing rig.jsonc
 
 Next:
   rig doctor

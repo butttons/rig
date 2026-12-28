@@ -62,10 +62,17 @@ func New(opts Options) (*Driver, error) {
 	if opts.Platform == "" {
 		opts.Platform = "ios"
 	}
+	sessionID := strings.TrimSpace(opts.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(os.Getenv("MOTE_SESSION"))
+	}
+	if env := strings.TrimSpace(os.Getenv("RIG_MOTE_DEVICE")); env != "" {
+		opts.Device = env
+	}
 	return &Driver{
 		bin:       bin,
 		opts:      opts,
-		sessionID: strings.TrimSpace(opts.SessionID),
+		sessionID: sessionID,
 	}, nil
 }
 
