@@ -73,6 +73,16 @@ type WaitForOptions struct {
 	TimeoutMS int    `json:"timeout_ms,omitempty"` // default 5000
 }
 
+// WaitForResponseOptions configures waiting for a matching CDP network response.
+type WaitForResponseOptions struct {
+	URLPattern       string `json:"url_pattern"`
+	Method           string `json:"method,omitempty"`
+	Status           int    `json:"status,omitempty"`
+	AllowErrorStatus bool   `json:"allow_error_status,omitempty"`
+	TimeoutMS        int    `json:"timeout_ms,omitempty"` // default 5000
+	Since            string `json:"since,omitempty"`      // "step" (default) | "action" | "navigation" | "any"
+}
+
 // StorageSpec defines browser storage entries and cookies to seed.
 type StorageSpec struct {
 	LocalStorage   map[string]string `json:"local_storage,omitempty"`
@@ -131,6 +141,7 @@ type BrowserDriver interface {
 	Hover(ctx context.Context, selector string) error
 	SelectOption(ctx context.Context, selector, value string) error
 	WaitFor(ctx context.Context, opts WaitForOptions) error
+	WaitForResponse(ctx context.Context, opts WaitForResponseOptions) error
 	AssertText(ctx context.Context, selector, contains, equals string) error
 	AssertURL(ctx context.Context, contains, equals string) error
 	Eval(ctx context.Context, script string) (any, error)

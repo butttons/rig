@@ -164,6 +164,7 @@ Use `X-Rig-Namespace: <ns>` to isolate simulator state, faults, and ledger per n
 - **Bounded stdout:** Head+tail line truncation protects agent context windows by default; pass `--full` to disable.
 - **Self-teaching errors:** Failures print exact runnable fix commands (`fix: ...`) to stderr.
 - **Universal browser invariants:** `cdp.visit` and `cdp.check_invariants` automatically check `no-console-error`, `no-5xx`, `no-external-request`, `no-network-error`, `no-horizontal-overflow`, `popovers-in-viewport`, and `no-blank-screen` (opt out per step via `ignore_invariants`).
+- **Race-free network synchronization:** `cdp.wait_for_response` matches buffered and in-flight `Network.responseReceived` + `Network.loadingFinished` events by `url_pattern` (glob or substring), optional `method`, and `status` so assertions run strictly post-hydration.
 
 ## Architecture
 

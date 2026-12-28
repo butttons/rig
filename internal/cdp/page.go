@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,9 +27,22 @@ var (
 	_ driver.BrowserDriver = (*Page)(nil)
 )
 
+const maxRecentResponses = 500
+
 type netRequest struct {
 	Method string
 	URL    string
+}
+
+type netResponse struct {
+	Seq       uint64
+	RequestID string
+	Method    string
+	URL       string
+	Status    int
+	Finished  bool
+	Failed    bool
+	ErrorText string
 }
 
 // Page represents a single isolated incognito BrowserContext tab.
@@ -50,6 +64,11 @@ type Page struct {
 	externalReqs    []string
 	networkErrors   []string
 	requests        map[string]netRequest
+	responses       []netResponse
+	inFlight        map[string]*netResponse
+	respSeq         uint64
+	actionSeq       uint64
+	respNotify      chan struct{}
 	loadCh          chan struct{}
 	domCh           chan struct{}
 
@@ -189,32 +208,67 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 			BlockedReason string `json:"blockedReason"`
 		}
 		if json.Unmarshal(params, &ev) == nil {
-			if ev.Canceled || isBenignNetworkError(ev.ErrorText, ev.BlockedReason) {
-				return
-			}
 			errText := strings.TrimSpace(ev.ErrorText)
 			if errText == "" {
 				errText = "network error"
 			}
 			p.mu.Lock()
 			req := p.requests[ev.RequestID]
-			var msg string
-			switch {
-			case req.Method != "" && req.URL != "":
-				msg = fmt.Sprintf("%s %s failed (%s)", req.Method, req.URL, errText)
-			case req.URL != "":
-				msg = fmt.Sprintf("%s failed (%s)", req.URL, errText)
-			default:
-				msg = fmt.Sprintf("request %s failed (%s)", ev.RequestID, errText)
+			if inf, ok := p.inFlight[ev.RequestID]; ok {
+				delete(p.inFlight, ev.RequestID)
+				inf.Finished = true
+				inf.Failed = !ev.Canceled
+				inf.ErrorText = errText
+				p.appendResponseLocked(*inf)
+				p.broadcastRespLocked()
+			} else if !ev.Canceled && req.URL != "" {
+				p.respSeq++
+				p.appendResponseLocked(netResponse{
+					Seq:       p.respSeq,
+					RequestID: ev.RequestID,
+					Method:    req.Method,
+					URL:       req.URL,
+					Finished:  true,
+					Failed:    true,
+					ErrorText: errText,
+				})
+				p.broadcastRespLocked()
 			}
-			p.networkErrors = append(p.networkErrors, msg)
+			if !ev.Canceled && !isBenignNetworkError(ev.ErrorText, ev.BlockedReason) {
+				var msg string
+				switch {
+				case req.Method != "" && req.URL != "":
+					msg = fmt.Sprintf("%s %s failed (%s)", req.Method, req.URL, errText)
+				case req.URL != "":
+					msg = fmt.Sprintf("%s failed (%s)", req.URL, errText)
+				default:
+					msg = fmt.Sprintf("request %s failed (%s)", ev.RequestID, errText)
+				}
+				p.networkErrors = append(p.networkErrors, msg)
+			}
+			p.mu.Unlock()
+		}
+
+	case "Network.loadingFinished":
+		var ev struct {
+			RequestID string `json:"requestId"`
+		}
+		if json.Unmarshal(params, &ev) == nil && ev.RequestID != "" {
+			p.mu.Lock()
+			if inf, ok := p.inFlight[ev.RequestID]; ok {
+				delete(p.inFlight, ev.RequestID)
+				inf.Finished = true
+				p.appendResponseLocked(*inf)
+				p.broadcastRespLocked()
+			}
 			p.mu.Unlock()
 		}
 
 	case "Network.responseReceived":
 		var ev struct {
-			Type     string `json:"type"`
-			Response struct {
+			RequestID string `json:"requestId"`
+			Type      string `json:"type"`
+			Response  struct {
 				URL    string `json:"url"`
 				Status int    `json:"status"`
 			} `json:"response"`
@@ -227,9 +281,59 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 			if ev.Response.Status >= http.StatusInternalServerError {
 				p.serverErrors = append(p.serverErrors, fmt.Sprintf("%d %s", ev.Response.Status, ev.Response.URL))
 			}
+			if ev.Response.URL != "" {
+				req := p.requests[ev.RequestID]
+				p.respSeq++
+				nr := &netResponse{
+					Seq:       p.respSeq,
+					RequestID: ev.RequestID,
+					Method:    req.Method,
+					URL:       ev.Response.URL,
+					Status:    ev.Response.Status,
+				}
+				if ev.RequestID != "" {
+					if p.inFlight == nil {
+						p.inFlight = make(map[string]*netResponse)
+					}
+					p.inFlight[ev.RequestID] = nr
+				} else {
+					nr.Finished = true
+					p.appendResponseLocked(*nr)
+				}
+				p.broadcastRespLocked()
+			}
 			p.mu.Unlock()
 		}
 	}
+}
+
+func (p *Page) appendResponseLocked(r netResponse) {
+	if len(p.responses) >= maxRecentResponses {
+		copy(p.responses, p.responses[1:])
+		p.responses[len(p.responses)-1] = r
+		return
+	}
+	p.responses = append(p.responses, r)
+}
+
+func (p *Page) ensureRespNotifyLocked() chan struct{} {
+	if p.respNotify == nil {
+		p.respNotify = make(chan struct{})
+	}
+	return p.respNotify
+}
+
+func (p *Page) broadcastRespLocked() {
+	if p.respNotify != nil {
+		close(p.respNotify)
+	}
+	p.respNotify = make(chan struct{})
+}
+
+func (p *Page) markAction() {
+	p.mu.Lock()
+	p.actionSeq = p.respSeq
+	p.mu.Unlock()
 }
 
 func (p *Page) appendRecordFrame(data []byte, ts time.Time) {
@@ -310,6 +414,11 @@ func (p *Page) ResetEvents() {
 	p.externalReqs = nil
 	p.networkErrors = nil
 	p.requests = nil
+	p.responses = nil
+	p.inFlight = nil
+	p.respSeq = 0
+	p.actionSeq = 0
+	p.broadcastRespLocked()
 	for {
 		select {
 		case <-p.loadCh:
@@ -494,6 +603,7 @@ func (p *Page) Visit(ctx context.Context, rawURL string, opts driver.VisitOption
 
 // Click clicks the first element matching CSS selector.
 func (p *Page) Click(ctx context.Context, selector string) error {
+	p.markAction()
 	selJSON, _ := json.Marshal(selector)
 	expr := fmt.Sprintf(`(() => {
 		const el = document.querySelector(%s);
@@ -517,6 +627,7 @@ func (p *Page) Click(ctx context.Context, selector string) error {
 
 // Fill sets the value of an input/textarea matching selector and dispatches input/change events.
 func (p *Page) Fill(ctx context.Context, selector, value string) error {
+	p.markAction()
 	selJSON, _ := json.Marshal(selector)
 	valJSON, _ := json.Marshal(value)
 	expr := fmt.Sprintf(`(() => {
@@ -832,6 +943,7 @@ func (p *Page) evalJSON(ctx context.Context, expr string, out any) error {
 
 // PressKey optionally focuses selector and dispatches rawKeyDown + keyUp via Input.dispatchKeyEvent.
 func (p *Page) PressKey(ctx context.Context, selector, key string, modifiers []string) error {
+	p.markAction()
 	if key == "" {
 		return fmt.Errorf("press_key: key is required")
 	}
@@ -1052,6 +1164,7 @@ func (p *Page) EmulateMedia(ctx context.Context, opts driver.MediaOptions) error
 
 // Hover computes the center of selector via getBoundingClientRect() and dispatches mouseMoved.
 func (p *Page) Hover(ctx context.Context, selector string) error {
+	p.markAction()
 	selJSON, _ := json.Marshal(selector)
 	expr := fmt.Sprintf(`(() => {
 		const el = document.querySelector(%s);
@@ -1084,6 +1197,7 @@ func (p *Page) Hover(ctx context.Context, selector string) error {
 
 // SelectOption sets a <select> element's value (matching option value or text) and fires input + change.
 func (p *Page) SelectOption(ctx context.Context, selector, value string) error {
+	p.markAction()
 	selJSON, _ := json.Marshal(selector)
 	valJSON, _ := json.Marshal(value)
 	expr := fmt.Sprintf(`(() => {
@@ -1221,6 +1335,183 @@ func (p *Page) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
 			return ctx.Err()
 		}
 	}
+}
+
+// WaitForResponse waits for a network response matching opts.URLPattern (and optional
+// opts.Method) to complete (Network.responseReceived + Network.loadingFinished).
+//
+// It inspects buffered completed responses from the requested window (default: "step",
+// i.e. since the last interactive action or navigation) AND listens for in-flight or
+// upcoming matching responses so there is no race regardless of arrival timing.
+func (p *Page) WaitForResponse(ctx context.Context, opts driver.WaitForResponseOptions) error {
+	pattern := strings.TrimSpace(opts.URLPattern)
+	if pattern == "" {
+		return fmt.Errorf("wait_for_response: url_pattern is required")
+	}
+	wantMethod := strings.ToUpper(strings.TrimSpace(opts.Method))
+	since := strings.ToLower(strings.TrimSpace(opts.Since))
+	switch since {
+	case "", "step", "action", "navigation", "any":
+	default:
+		return fmt.Errorf("wait_for_response: invalid since %q (expected step, action, navigation, or any)", opts.Since)
+	}
+	timeoutMS := opts.TimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = 5000
+	}
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for {
+		p.mu.Lock()
+		var minSeq uint64
+		if since == "" || since == "step" || since == "action" {
+			minSeq = p.actionSeq
+		}
+		// Check buffered completed responses from newest to oldest? Oldest first ensures
+		// deterministic ordering if multiple responses match in the same window.
+		for i := range p.responses {
+			r := p.responses[i]
+			if r.Seq <= minSeq {
+				continue
+			}
+			if !matchResponse(r, pattern, wantMethod) {
+				continue
+			}
+			p.mu.Unlock()
+			return validateMatchedResponse(r, opts)
+		}
+		ch := p.ensureRespNotifyLocked()
+		p.mu.Unlock()
+
+		select {
+		case <-ch:
+			continue
+		case <-timer.C:
+			p.mu.Lock()
+			recent := formatRecentResponsesLocked(p.responses, p.inFlight, 10)
+			p.mu.Unlock()
+			return fmt.Errorf("wait_for_response timed out after %s waiting for %s\n%s",
+				timeout, describeWaitTarget(pattern, wantMethod, opts.Status), recent)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func matchResponse(r netResponse, pattern, wantMethod string) bool {
+	if wantMethod != "" && !strings.EqualFold(r.Method, wantMethod) {
+		return false
+	}
+	return matchURLPattern(pattern, r.URL)
+}
+
+func validateMatchedResponse(r netResponse, opts driver.WaitForResponseOptions) error {
+	label := strings.TrimSpace(r.Method + " " + r.URL)
+	if r.Failed {
+		errText := r.ErrorText
+		if errText == "" {
+			errText = "network error"
+		}
+		return fmt.Errorf("wait_for_response: %s failed (%s)", label, errText)
+	}
+	if opts.Status > 0 {
+		if r.Status != opts.Status {
+			return fmt.Errorf("wait_for_response: %s returned status %d, want %d", label, r.Status, opts.Status)
+		}
+		return nil
+	}
+	if !opts.AllowErrorStatus && r.Status >= 400 {
+		return fmt.Errorf("wait_for_response: %s returned unexpected error status %d (set allow_error_status: true or explicit status to allow)", label, r.Status)
+	}
+	return nil
+}
+
+func matchURLPattern(pattern, rawURL string) bool {
+	if !strings.ContainsAny(pattern, "*?") {
+		return strings.Contains(rawURL, pattern)
+	}
+	if globMatch(pattern, rawURL) {
+		return true
+	}
+	if u, err := url.Parse(rawURL); err == nil {
+		if reqURI := u.RequestURI(); reqURI != "" && globMatch(pattern, reqURI) {
+			return true
+		}
+		if u.Path != "" && globMatch(pattern, u.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+// globMatch matches s against pattern where '*' matches any sequence (including '/')
+// and '?' matches any single byte.
+func globMatch(pattern, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[si]) {
+			pi++
+			si++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+func describeWaitTarget(pattern, method string, status int) string {
+	var b strings.Builder
+	if method != "" {
+		b.WriteString(method)
+		b.WriteByte(' ')
+	}
+	b.WriteString(pattern)
+	if status > 0 {
+		fmt.Fprintf(&b, " (status=%d)", status)
+	}
+	return b.String()
+}
+
+func formatRecentResponsesLocked(done []netResponse, inFlight map[string]*netResponse, limit int) string {
+	total := len(done) + len(inFlight)
+	if total == 0 {
+		return "recent responses: none"
+	}
+	entries := make([]string, 0, min(total, limit))
+	// Collect up to limit most recent completed responses.
+	start := len(done) - limit
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < len(done); i++ {
+		r := done[i]
+		if r.Failed {
+			entries = append(entries, fmt.Sprintf("  - %s %s (failed: %s)", r.Method, r.URL, r.ErrorText))
+		} else {
+			entries = append(entries, fmt.Sprintf("  - %s %s (%d)", r.Method, r.URL, r.Status))
+		}
+	}
+	for _, r := range inFlight {
+		if len(entries) >= limit {
+			break
+		}
+		entries = append(entries, fmt.Sprintf("  - %s %s (%d, in-flight)", r.Method, r.URL, r.Status))
+	}
+	return fmt.Sprintf("recent responses (%d shown of %d):\n%s", len(entries), total, strings.Join(entries, "\n"))
 }
 
 // AssertText verifies that the textContent of selector matches contains and/or equals.

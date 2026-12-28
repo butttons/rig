@@ -53,6 +53,7 @@
               "cdp.hover",
               "cdp.select_option",
               "cdp.wait_for",
+              "cdp.wait_for_response",
               "cdp.assert_text",
               "cdp.assert_url",
               "cdp.eval",
@@ -115,6 +116,25 @@
           "reduced_motion": { "type": "string", "enum": ["reduce", "no-preference"] },
           "media": { "type": "string", "enum": ["screen", "print"] },
           "text": { "type": "string" },
+          "url_pattern": {
+            "type": "string",
+            "description": "Glob (*, ?) or substring pattern matched against request URL/path for cdp.wait_for_response."
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599,
+            "description": "Optional exact HTTP status code expected by cdp.wait_for_response."
+          },
+          "allow_error_status": {
+            "type": "boolean",
+            "description": "When true, cdp.wait_for_response does not fail on 4xx/5xx responses if no explicit status is set."
+          },
+          "since": {
+            "type": "string",
+            "enum": ["step", "action", "navigation", "any"],
+            "description": "Window start for buffered response matching in cdp.wait_for_response (default: step)."
+          },
           "timeout_ms": { "type": "integer", "minimum": 0 },
           "contains": { "type": "string" },
           "equals": { "type": "string" },

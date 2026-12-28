@@ -862,3 +862,85 @@ setTimeout(() => ac.abort(), 10);
 		t.Fatalf("did not expect no-network-error for benign AbortController abort, got %+v", f)
 	}
 }
+
+func TestWaitForResponseIntegration(t *testing.T) {
+	if _, err := DiscoverChrome(); err != nil {
+		t.Skipf("skipping integration test (Chrome not found): %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html><body>
+			<button id="load-delayed">Load Delayed</button>
+			<button id="load-404">Load 404</button>
+			<div id="out">initial</div>
+			<script>
+				document.getElementById('load-delayed').addEventListener('click', () => {
+					fetch('/v1/profiles/123').then(r => r.json()).then(d => {
+						document.getElementById('out').textContent = d.name;
+					});
+				});
+				document.getElementById('load-404').addEventListener('click', () => {
+					fetch('/v1/missing/999');
+				});
+			</script>
+		</body></html>`))
+	})
+	mux.HandleFunc("/v1/profiles/123", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(120 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"123","name":"Hydrated Profile"}`))
+	})
+	mux.HandleFunc("/v1/missing/999", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not found"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b, err := Launch(ctx, Options{MaxTabs: 1})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	defer b.Close()
+
+	page, err := b.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("NewPage: %v", err)
+	}
+	defer page.Close()
+
+	if _, err := page.Visit(ctx, srv.URL+"/", driver.VisitOptions{
+		Viewport: &driver.Viewport{Width: 1280, Height: 800},
+	}); err != nil {
+		t.Fatalf("Visit: %v", err)
+	}
+
+	if err := page.Click(ctx, "#load-delayed"); err != nil {
+		t.Fatalf("Click #load-delayed: %v", err)
+	}
+	if err := page.WaitForResponse(ctx, driver.WaitForResponseOptions{
+		URLPattern: "/v1/profiles/*",
+		Method:     "GET",
+		Status:     200,
+		TimeoutMS:  3000,
+	}); err != nil {
+		t.Fatalf("WaitForResponse delayed: %v", err)
+	}
+	if err := page.WaitFor(ctx, driver.WaitForOptions{Selector: "#out", Text: "Hydrated Profile", TimeoutMS: 2000}); err != nil {
+		t.Fatalf("WaitFor hydrated text: %v", err)
+	}
+
+	if err := page.Click(ctx, "#load-404"); err != nil {
+		t.Fatalf("Click #load-404: %v", err)
+	}
+	err = page.WaitForResponse(ctx, driver.WaitForResponseOptions{
+		URLPattern: "/v1/missing/*",
+		TimeoutMS:  3000,
+	})
+	if err == nil || !strings.Contains(err.Error(), "unexpected error status 404") {
+		t.Fatalf("expected 404 error from WaitForResponse, got %v", err)
+	}
+}

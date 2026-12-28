@@ -199,3 +199,40 @@ func TestValidateIgnoreInvariants(t *testing.T) {
 		t.Fatalf("expected 1 unknown invariant error, got %v", errs)
 	}
 }
+
+func TestValidateWaitForResponse(t *testing.T) {
+	valid := &Flow{
+		ID: "cdp.wait-resp.valid",
+		Steps: []StepSpec{
+			{
+				Kind:       "cdp.wait_for_response",
+				URLPattern: "/v1/profiles/*",
+				Method:     "GET",
+				Status:     200,
+				TimeoutMS:  5000,
+				Since:      "step",
+			},
+			{
+				Kind:             "cdp.wait_for_response",
+				URLPattern:       "/api/users",
+				AllowErrorStatus: true,
+				Since:            "navigation",
+			},
+		},
+	}
+	if errs := ValidateFlow("wait-resp-valid.flow.jsonc", valid, nil); len(errs) != 0 {
+		t.Fatalf("expected 0 errors for valid cdp.wait_for_response, got %v", errs)
+	}
+
+	invalid := &Flow{
+		ID: "cdp.wait-resp.invalid",
+		Steps: []StepSpec{
+			{Kind: "cdp.wait_for_response"},
+			{Kind: "cdp.wait_for_response", URLPattern: "/x", Method: "BREW", Status: 99, TimeoutMS: -1, Since: "forever"},
+		},
+	}
+	errs := ValidateFlow("wait-resp-invalid.flow.jsonc", invalid, nil)
+	if len(errs) != 5 {
+		t.Fatalf("expected 5 validation errors, got %d: %v", len(errs), errs)
+	}
+}

@@ -902,6 +902,20 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		}
 		return bd.WaitFor(ctx, waitOpts)
 
+	case "cdp.wait_for_response":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.WaitForResponse(ctx, driver.WaitForResponseOptions{
+			URLPattern:       renderActorString(step.URLPattern, actorName, actor),
+			Method:           renderActorString(step.Method, actorName, actor),
+			Status:           step.Status,
+			AllowErrorStatus: step.AllowErrorStatus,
+			TimeoutMS:        step.TimeoutMS,
+			Since:            step.Since,
+		})
+
 	case "mote.swipe", "ui.swipe":
 		md, err := requireMobileDriver(ui, step.Kind)
 		if err != nil {

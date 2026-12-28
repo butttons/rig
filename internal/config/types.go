@@ -235,8 +235,12 @@ type StepSpec struct {
 	Files          []string          `json:"files,omitempty"`
 	ReducedMotion  string            `json:"reduced_motion,omitempty"`
 	Media          string            `json:"media,omitempty"`
-	Text           string            `json:"text,omitempty"`
-	TimeoutMS      int               `json:"timeout_ms,omitempty"`
+	Text             string            `json:"text,omitempty"`
+	URLPattern       string            `json:"url_pattern,omitempty"`
+	Status           int               `json:"status,omitempty"`
+	AllowErrorStatus bool              `json:"allow_error_status,omitempty"`
+	Since            string            `json:"since,omitempty"`
+	TimeoutMS        int               `json:"timeout_ms,omitempty"`
 	Contains       string            `json:"contains,omitempty"`
 	Equals         string            `json:"equals,omitempty"`
 	Script         string            `json:"script,omitempty"`

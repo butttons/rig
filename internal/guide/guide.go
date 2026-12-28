@@ -113,6 +113,7 @@ Step Kinds:
   - cdp.hover          Move mouse to element center via getBoundingClientRect()
   - cdp.select_option  Select <select> option by value or text and fire input+change
   - cdp.wait_for       Poll until selector/text is visible, hidden, or attached
+  - cdp.wait_for_response Wait for matching network response (buffered + in-flight) to finish
   - cdp.assert_text    Assert element textContent (contains and/or equals)
   - cdp.assert_url     Assert window.location.href (contains and/or equals)
   - cdp.eval           Evaluate JS (awaitPromise + returnByValue) with optional equals/contains
@@ -199,6 +200,7 @@ Browser Verbs (BrowserDriver):
   - cdp.hover          Dispatch mouseMoved to element center
   - cdp.select_option  Choose <select> option by value or label text
   - cdp.wait_for       Poll selector/text until visible (default), hidden, or attached
+  - cdp.wait_for_response Wait for matching Network.responseReceived + loadingFinished (url_pattern, optional method/status/allow_error_status/since/timeout_ms)
   - cdp.assert_text    Assert element textContent (contains/equals)
   - cdp.assert_url     Assert window.location.href (contains/equals)
   - cdp.eval           Evaluate JS expression/IIFE (awaitPromise=true, returnByValue=true)

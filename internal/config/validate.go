@@ -38,6 +38,7 @@ var (
 		"cdp.expect_visible": true, "cdp.check_invariants": true, "cdp.screenshot": true,
 		"cdp.press_key": true, "cdp.upload_file": true, "cdp.emulate_media": true,
 		"cdp.hover": true, "cdp.select_option": true, "cdp.wait_for": true,
+		"cdp.wait_for_response": true,
 		"cdp.assert_text": true, "cdp.assert_url": true, "cdp.eval": true,
 		"cdp.set_storage": true,
 		"mote.visit": true, "mote.click": true, "mote.fill": true,
@@ -54,6 +55,7 @@ var (
 	validScrollDirs      = map[string]bool{"": true, "up": true, "down": true, "left": true, "right": true, "top": true, "bottom": true, "refresh": true}
 	validButtons         = map[string]bool{"home": true, "back": true, "app_switcher": true, "rotate": true, "lock": true, "unlock": true}
 	validStatusBarAction = map[string]bool{"": true, "override": true, "clear": true, "list": true}
+	validWaitSince       = map[string]bool{"": true, "step": true, "action": true, "navigation": true, "any": true}
 	validInvariants      = map[string]bool{
 		"no-console-error":       true,
 		"no-5xx":                 true,
@@ -563,6 +565,22 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 			}
 			if st.State != "" && st.State != "visible" && st.State != "hidden" && st.State != "attached" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/state", Message: fmt.Sprintf("invalid wait_for state %q", st.State), Hint: `use "visible", "hidden", or "attached"`})
+			}
+			if st.TimeoutMS < 0 {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/timeout_ms", Message: fmt.Sprintf("timeout_ms %d must be >= 0", st.TimeoutMS), Hint: `set "timeout_ms": 5000`})
+			}
+		case "cdp.wait_for_response":
+			if strings.TrimSpace(st.URLPattern) == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/url_pattern", Message: "cdp.wait_for_response requires url_pattern", Hint: `set "url_pattern": "/v1/profiles/*" or "/api/users"`})
+			}
+			if st.Method != "" && !validMethod[strings.ToUpper(strings.TrimSpace(st.Method))] {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/method", Message: fmt.Sprintf("invalid HTTP method %q", st.Method), Hint: `use GET, POST, PUT, PATCH, DELETE, HEAD, or OPTIONS`})
+			}
+			if st.Status != 0 && (st.Status < 100 || st.Status > 599) {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/status", Message: fmt.Sprintf("invalid HTTP status %d", st.Status), Hint: `use an HTTP status code between 100 and 599, e.g. 200`})
+			}
+			if !validWaitSince[strings.ToLower(strings.TrimSpace(st.Since))] {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/since", Message: fmt.Sprintf("invalid since %q", st.Since), Hint: `use "step", "action", "navigation", or "any"`})
 			}
 			if st.TimeoutMS < 0 {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/timeout_ms", Message: fmt.Sprintf("timeout_ms %d must be >= 0", st.TimeoutMS), Hint: `set "timeout_ms": 5000`})
