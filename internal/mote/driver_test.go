@@ -106,6 +106,8 @@ func TestDiscoverMoteEnv(t *testing.T) {
 }
 
 func TestDriverLifecycleAndActions(t *testing.T) {
+	t.Setenv("MOTE_SESSION", "")
+	t.Setenv("RIG_MOTE_DEVICE", "")
 	logPath := filepath.Join(t.TempDir(), "mote.log")
 	pngPath, wantPNG := makeTestPNG(t)
 	snap := `{"elements":[
@@ -193,6 +195,7 @@ func TestDriverLifecycleAndActions(t *testing.T) {
 }
 
 func TestDriverExistingSessionDoesNotLeaseOrStop(t *testing.T) {
+	t.Setenv("MOTE_SESSION", "")
 	logPath := filepath.Join(t.TempDir(), "mote.log")
 	pngPath, _ := makeTestPNG(t)
 	bin := writeFakeMote(t, logPath, pngPath, `{"elements":[{"ref":"@e1","text":"Ready"}]}`)
@@ -215,6 +218,90 @@ func TestDriverExistingSessionDoesNotLeaseOrStop(t *testing.T) {
 	if strings.Contains(logStr, "lease ") || strings.Contains(logStr, "stop ") {
 		t.Fatalf("existing session should not lease or stop, got log:\n%s", logStr)
 	}
+}
+
+func TestDriverMoteSessionEnvFallbackAndPrecedence(t *testing.T) {
+	t.Run("picks up MOTE_SESSION when SessionID empty", func(t *testing.T) {
+		t.Setenv("MOTE_SESSION", "  sess_from_env  ")
+		logPath := filepath.Join(t.TempDir(), "mote.log")
+		pngPath, _ := makeTestPNG(t)
+		bin := writeFakeMote(t, logPath, pngPath, `{"elements":[{"ref":"@e1","text":"Ready"}]}`)
+
+		d, err := New(Options{Bin: bin})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if d.SessionID() != "sess_from_env" {
+			t.Fatalf("SessionID() = %q, want sess_from_env", d.SessionID())
+		}
+		if err := d.AssertVisible(context.Background(), "Ready"); err != nil {
+			t.Fatalf("AssertVisible: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		logBytes, _ := os.ReadFile(logPath)
+		logStr := string(logBytes)
+		if !strings.Contains(logStr, "snapshot sess_from_env --full --json") {
+			t.Fatalf("expected snapshot to use sess_from_env, got log:\n%s", logStr)
+		}
+		if strings.Contains(logStr, "lease ") || strings.Contains(logStr, "stop ") {
+			t.Fatalf("MOTE_SESSION session should not lease or stop, got log:\n%s", logStr)
+		}
+	})
+
+	t.Run("explicit SessionID takes precedence over MOTE_SESSION", func(t *testing.T) {
+		t.Setenv("MOTE_SESSION", "sess_from_env")
+		logPath := filepath.Join(t.TempDir(), "mote.log")
+		pngPath, _ := makeTestPNG(t)
+		bin := writeFakeMote(t, logPath, pngPath, `{"elements":[{"ref":"@e1","text":"Ready"}]}`)
+
+		d, err := New(Options{Bin: bin, SessionID: "sess_explicit"})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if d.SessionID() != "sess_explicit" {
+			t.Fatalf("SessionID() = %q, want sess_explicit", d.SessionID())
+		}
+		if err := d.AssertVisible(context.Background(), "Ready"); err != nil {
+			t.Fatalf("AssertVisible: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		logBytes, _ := os.ReadFile(logPath)
+		logStr := string(logBytes)
+		if !strings.Contains(logStr, "snapshot sess_explicit --full --json") {
+			t.Fatalf("expected snapshot to use sess_explicit, got log:\n%s", logStr)
+		}
+		if strings.Contains(logStr, "lease ") || strings.Contains(logStr, "stop ") {
+			t.Fatalf("explicit session should not lease or stop, got log:\n%s", logStr)
+		}
+	})
+
+	t.Run("RIG_MOTE_DEVICE overrides Device on lease", func(t *testing.T) {
+		t.Setenv("MOTE_SESSION", "")
+		t.Setenv("RIG_MOTE_DEVICE", "iPhone 16 Pro")
+		logPath := filepath.Join(t.TempDir(), "mote.log")
+		pngPath, _ := makeTestPNG(t)
+		bin := writeFakeMote(t, logPath, pngPath, `{"elements":[{"ref":"@e1","text":"Ready"}]}`)
+
+		d, err := New(Options{Bin: bin, Platform: "ios", Device: "iPhone 15"})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := d.AssertVisible(context.Background(), "Ready"); err != nil {
+			t.Fatalf("AssertVisible: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		logBytes, _ := os.ReadFile(logPath)
+		logStr := string(logBytes)
+		if !strings.Contains(logStr, "lease --platform ios --device iPhone 16 Pro ") {
+			t.Fatalf("expected RIG_MOTE_DEVICE override in lease args, got log:\n%s", logStr)
+		}
+	})
 }
 
 func TestDriverInvariants(t *testing.T) {
