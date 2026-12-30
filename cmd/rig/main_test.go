@@ -105,3 +105,15 @@ func TestCLIPackSyncValidateAndProbeSpec(t *testing.T) {
 		t.Fatalf("probe --spec exited %d", code)
 	}
 }
+
+func TestCLIHelpAndUnmatchedFilters(t *testing.T) {
+	if code := runCLI([]string{"run", "--help"}); code != 0 {
+		t.Fatalf("run --help exited %d, want 0", code)
+	}
+	if code := runCLI([]string{"probe", "--help"}); code != 0 {
+		t.Fatalf("probe --help exited %d, want 0", code)
+	}
+	if code := runCLI([]string{"run", "--flow", "does-not-exist"}); code == 0 {
+		t.Fatalf("expected non-zero exit when --flow matches 0 cases")
+	}
+}

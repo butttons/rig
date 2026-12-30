@@ -27,6 +27,11 @@ Quick Start:
   rig diff [--open]                                 # inspect visual diffs & filmstrip HTML
   rig bless [filter]                                # promote .rig/out/actual -> rig/baselines
 
+Extensions (rig-ext-*):
+  Declare optional external extension plugins under "extensions" in rig.jsonc.
+  Reference extension: rig-ext-pgproxy (wraps internal/pgproxy via stdio + loopback control).
+  Flows can invoke extension verbs with step kind "ext.<name>.<verb>".
+
 Topics:
   rig guide overview | packs | flows | cdp | mote | pg-proxy | sim | probe
   rig schema config  | pack  | flow`,
@@ -171,6 +176,19 @@ rig.jsonc snippet:
     "upstream": "127.0.0.1:5432",
     "read_cache_ttl": "60s",
     "fresh_marker": "now() is not null"
+  }
+
+Extension form (rig-ext-pgproxy):
+  "extensions": {
+    "pgproxy": {
+      "command": "rig-ext-pgproxy",
+      "config": {
+        "listen": "127.0.0.1:0",
+        "upstream": "127.0.0.1:5432",
+        "read_cache_ttl": "60s",
+        "fresh_marker": "now() is not null"
+      }
+    }
   }
 
 Next:
