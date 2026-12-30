@@ -120,7 +120,7 @@ func ValidateJSONSchema(path string, schema map[string]any, val any) []SchemaVio
 		}
 	}
 
-	// Object required + properties checks.
+	// Object required, properties, and additionalProperties: false checks.
 	if obj, ok := val.(map[string]any); ok {
 		for _, key := range ExtractRequired(schema) {
 			if _, exists := obj[key]; !exists {
@@ -133,7 +133,8 @@ func ValidateJSONSchema(path string, schema map[string]any, val any) []SchemaVio
 				})
 			}
 		}
-		if props, ok := schema["properties"].(map[string]any); ok {
+		props, _ := schema["properties"].(map[string]any)
+		if len(props) > 0 {
 			keys := make([]string, 0, len(props))
 			for k := range props {
 				keys = append(keys, k)
@@ -147,6 +148,24 @@ func ValidateJSONSchema(path string, schema map[string]any, val any) []SchemaVio
 				if v, exists := obj[k]; exists {
 					out = append(out, ValidateJSONSchema(path+"."+k, subSchema, v)...)
 				}
+			}
+		}
+		if addProps, ok := schema["additionalProperties"].(bool); ok && !addProps {
+			extraKeys := make([]string, 0)
+			for k := range obj {
+				if _, allowed := props[k]; !allowed {
+					extraKeys = append(extraKeys, k)
+				}
+			}
+			sort.Strings(extraKeys)
+			for _, k := range extraKeys {
+				out = append(out, SchemaViolation{
+					Kind:     "schema_violation",
+					Path:     path + "." + k,
+					Expected: "absent",
+					Actual:   JSONType(obj[k]),
+					Message:  fmt.Sprintf("%s.%s: additional property is not allowed", path, k),
+				})
 			}
 		}
 	}
@@ -260,7 +279,14 @@ func SchemaAllowsNull(schema map[string]any) bool {
 			return true
 		}
 	}
-	for _, key := range []string{"oneOf", "anyOf"} {
+	if enumVals, ok := schema["enum"].([]any); ok {
+		for _, ev := range enumVals {
+			if ev == nil {
+				return true
+			}
+		}
+	}
+	for _, key := range []string{"oneOf", "anyOf", "allOf"} {
 		if branches, ok := schema[key].([]any); ok {
 			for _, b := range branches {
 				if bm, ok := b.(map[string]any); ok && SchemaAllowsNull(bm) {

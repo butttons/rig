@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -52,6 +53,44 @@ type compiledRoute struct {
 	segments []string
 }
 
+const (
+	maxSimBodyBytes     = 10 << 20 // 10 MiB safety cap
+	maxWebhookRespBytes = 4 << 20  // 4 MiB safety cap
+	maxNamespaces       = 128
+	maxNamespaceLen     = 64
+	maxSnapshots        = 64
+	maxSeedRows         = 10000
+	maxActiveFaults     = 256
+	maxLedgerEntries    = 2000
+	maxLedgerBodyBytes  = 64 << 10 // 64 KiB
+)
+
+var (
+	reNamespace       = regexp.MustCompile(`^[a-zA-Z0-9._:/-]+$`)
+	reSQLIdent        = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	reOrderBy         = regexp.MustCompile(`(?i)^[a-z_][a-z0-9_]*(\s+(asc|desc))?(\s*,\s*[a-z_][a-z0-9_]*(\s+(asc|desc))?)*$`)
+	reQueryTemplate   = regexp.MustCompile(`^\{\{\s*query\.([a-zA-Z0-9_.-]+)\s*\}\}$`)
+	reParamsTemplate  = regexp.MustCompile(`^\{\{\s*params\.([a-zA-Z0-9_.-]+)\s*\}\}$`)
+	sensitiveHdrNames = map[string]bool{
+		"authorization": true,
+		"cookie":        true,
+		"set-cookie":    true,
+		"x-api-key":     true,
+		"x-auth-token":  true,
+	}
+)
+
+type simHTTPError struct {
+	status int
+	msg    string
+}
+
+func (e simHTTPError) Error() string { return e.msg }
+
+func isLoopbackHost(host string) bool {
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
 // Engine is a generic, stateful, SQLite-backed HTTP/SSE/Webhook simulator.
 type Engine struct {
 	mu         sync.Mutex
@@ -64,6 +103,7 @@ type Engine struct {
 	faults     map[string][]activeFault
 	ledger     []LedgerEntry
 	snapshots  map[string]*snapshotState
+	snapOrder  []string
 	snapSeq    int
 	client     *http.Client
 	nowFn      func() time.Time
@@ -79,6 +119,19 @@ func NewEngine(packs []*config.Pack, secrets map[string]string) (*Engine, error)
 	}
 	db.SetMaxOpenConns(1)
 
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if !isLoopbackHost(req.URL.Hostname()) {
+				return fmt.Errorf("Law #1 violation: webhook redirect target %q must be loopback (127.0.0.1, localhost, or ::1)", req.URL.String())
+			}
+			return nil
+		},
+	}
+
 	e := &Engine{
 		db:         db,
 		packs:      make(map[string]*config.Pack, len(packs)),
@@ -86,7 +139,7 @@ func NewEngine(packs []*config.Pack, secrets map[string]string) (*Engine, error)
 		secrets:    cloneStringMap(secrets),
 		faults:     make(map[string][]activeFault),
 		snapshots:  make(map[string]*snapshotState),
-		client:     &http.Client{Timeout: 5 * time.Second},
+		client:     client,
 		nowFn:      func() time.Time { return time.Now().UTC() },
 		namespaces: make(map[string]*Engine),
 	}
@@ -127,6 +180,9 @@ func (e *Engine) engineForNamespace(rawNS string) (*Engine, error) {
 	if ns == "" || ns == "default" {
 		return e, nil
 	}
+	if len(ns) > maxNamespaceLen || !reNamespace.MatchString(ns) {
+		return nil, simHTTPError{status: http.StatusBadRequest, msg: fmt.Sprintf("invalid X-Rig-Namespace %q (max %d chars, [a-zA-Z0-9._-]+)", ns, maxNamespaceLen)}
+	}
 
 	e.nsMu.RLock()
 	child, ok := e.namespaces[ns]
@@ -139,6 +195,9 @@ func (e *Engine) engineForNamespace(rawNS string) (*Engine, error) {
 	defer e.nsMu.Unlock()
 	if child, ok := e.namespaces[ns]; ok {
 		return child, nil
+	}
+	if len(e.namespaces) >= maxNamespaces {
+		return nil, simHTTPError{status: http.StatusTooManyRequests, msg: fmt.Sprintf("namespace limit exceeded (max %d)", maxNamespaces)}
 	}
 
 	e.mu.Lock()
@@ -199,10 +258,16 @@ func (e *Engine) registerPackLocked(p *config.Pack) error {
 	e.packOrder = append(e.packOrder, p.Name)
 
 	for _, tbl := range p.Tables {
+		if !reSQLIdent.MatchString(tbl.Name) {
+			return fmt.Errorf("invalid table identifier %q in pack %q", tbl.Name, p.Name)
+		}
 		tname := sqlTableName(p.Name, tbl.Name)
 		colMap := make(map[string]string, len(tbl.Columns))
 		colsDDL := make([]string, 0, len(tbl.Columns))
 		for _, col := range tbl.Columns {
+			if !reSQLIdent.MatchString(col.Name) {
+				return fmt.Errorf("invalid column identifier %q in table %s.%s", col.Name, p.Name, tbl.Name)
+			}
 			ct := strings.ToUpper(col.Type)
 			if ct == "" {
 				ct = "TEXT"
@@ -282,6 +347,8 @@ func (e *Engine) Reset() error {
 	}
 	e.faults = make(map[string][]activeFault)
 	e.ledger = nil
+	e.snapshots = make(map[string]*snapshotState)
+	e.snapOrder = nil
 	return nil
 }
 
@@ -293,9 +360,15 @@ func (e *Engine) Snapshot() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	for len(e.snapOrder) >= maxSnapshots {
+		oldest := e.snapOrder[0]
+		e.snapOrder = e.snapOrder[1:]
+		delete(e.snapshots, oldest)
+	}
 	e.snapSeq++
 	id := fmt.Sprintf("snap_%d", e.snapSeq)
 	e.snapshots[id] = snap
+	e.snapOrder = append(e.snapOrder, id)
 	return id, nil
 }
 
@@ -344,6 +417,9 @@ func (e *Engine) SetFault(packName, faultName string, clear bool, count int) err
 	} else if spec.Once {
 		rem = 1
 	}
+	if len(e.faults[packName]) >= maxActiveFaults {
+		return fmt.Errorf("active fault limit exceeded (max %d) in pack %q", maxActiveFaults, packName)
+	}
 	e.faults[packName] = append(e.faults[packName], activeFault{
 		name:      faultName,
 		spec:      spec,
@@ -379,7 +455,7 @@ func (e *Engine) TriggerWebhook(ctx context.Context, packName, signerName, targe
 		return 0, nil, "", "", fmt.Errorf("invalid webhook target %q", target)
 	}
 	host := u.Hostname()
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+	if !isLoopbackHost(host) {
 		return 0, nil, "", "", fmt.Errorf("Law #1 violation: webhook target %q must be loopback (127.0.0.1, localhost, or ::1)", target)
 	}
 
@@ -440,7 +516,7 @@ func (e *Engine) TriggerWebhook(ctx context.Context, packName, signerName, targe
 		return 0, nil, sigHeader, sigValue, err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebhookRespBytes))
 	return resp.StatusCode, respBody, sigHeader, sigValue, nil
 }
 
@@ -467,7 +543,11 @@ func (e *Engine) Probe(packName, method, reqPath string, body []byte, headers ma
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	target, err := e.engineForNamespace(r.Header.Get("X-Rig-Namespace"))
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if se, ok := err.(simHTTPError); ok {
+			status = se.status
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/_sim/") {
@@ -475,6 +555,22 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target.handlePackRequest(w, r)
+}
+
+func decodeControlJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxSimBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error": fmt.Sprintf("request body exceeds maximum size of %d bytes", maxSimBodyBytes),
+		})
+		return false
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return false
+	}
+	return true
 }
 
 func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
@@ -510,8 +606,7 @@ func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			SnapshotID string `json:"snapshot_id"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		if !decodeControlJSON(w, r, &req) {
 			return
 		}
 		if err := e.Restore(req.SnapshotID); err != nil {
@@ -530,8 +625,11 @@ func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
 			Table string           `json:"table"`
 			Rows  []map[string]any `json:"rows"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		if !decodeControlJSON(w, r, &req) {
+			return
+		}
+		if len(req.Rows) > maxSeedRows {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("seed row count %d exceeds maximum of %d", len(req.Rows), maxSeedRows)})
 			return
 		}
 		if err := e.Seed(req.Pack, req.Table, req.Rows); err != nil {
@@ -551,8 +649,7 @@ func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
 			Clear bool   `json:"clear"`
 			Count int    `json:"count"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		if !decodeControlJSON(w, r, &req) {
 			return
 		}
 		if err := e.SetFault(req.Pack, req.Fault, req.Clear, req.Count); err != nil {
@@ -573,8 +670,7 @@ func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
 			Payload any               `json:"payload"`
 			Headers map[string]string `json:"headers"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		if !decodeControlJSON(w, r, &req) {
 			return
 		}
 		status, body, sigHdr, sigVal, err := e.TriggerWebhook(r.Context(), req.Pack, req.Signer, req.Target, req.Payload, req.Headers)
@@ -655,8 +751,6 @@ func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown /_sim endpoint"})
 	}
 }
-
-const maxSimBodyBytes = 10 << 20 // 10 MiB safety cap
 
 func (e *Engine) handlePackRequest(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxSimBodyBytes)
@@ -925,6 +1019,9 @@ func (e *Engine) executeRouteLocked(rt *compiledRoute, ctx *EvalContext) (int, m
 	case "select":
 		rows, err := e.selectRowsLocked(rt.pack.Name, spec.Table, spec.Where, spec.OrderBy, spec.Limit, ctx)
 		if err != nil {
+			if se, ok := err.(simHTTPError); ok {
+				return se.status, respHeaders, map[string]any{"error": se.msg}, nil, nil
+			}
 			return http.StatusInternalServerError, respHeaders, nil, nil, err
 		}
 		if spec.Single {
@@ -982,6 +1079,9 @@ func (e *Engine) executeRouteLocked(rt *compiledRoute, ctx *EvalContext) (int, m
 	case "update":
 		updated, err := e.updateRowsLocked(rt.pack.Name, spec.Table, spec.Where, spec.Set, ctx)
 		if err != nil {
+			if se, ok := err.(simHTTPError); ok {
+				return se.status, respHeaders, map[string]any{"error": se.msg}, nil, nil
+			}
 			return http.StatusInternalServerError, respHeaders, nil, nil, err
 		}
 		if len(updated) == 0 {
@@ -1010,6 +1110,9 @@ func (e *Engine) executeRouteLocked(rt *compiledRoute, ctx *EvalContext) (int, m
 	case "delete":
 		affected, err := e.deleteRowsLocked(rt.pack.Name, spec.Table, spec.Where, ctx)
 		if err != nil {
+			if se, ok := err.(simHTTPError); ok {
+				return se.status, respHeaders, map[string]any{"error": se.msg}, nil, nil
+			}
 			return http.StatusInternalServerError, respHeaders, nil, nil, err
 		}
 		if spec.Single && affected == 0 {
@@ -1071,18 +1174,27 @@ func (e *Engine) insertRowsLocked(packName, tableName string, rows []map[string]
 }
 
 func (e *Engine) selectRowsLocked(packName, tableName string, where map[string]string, orderBy string, limit int, ctx *EvalContext) ([]map[string]any, error) {
+	if !reSQLIdent.MatchString(tableName) {
+		return nil, simHTTPError{status: http.StatusBadRequest, msg: fmt.Sprintf("invalid table identifier %q", tableName)}
+	}
 	tname := sqlTableName(packName, tableName)
 	colTypes, ok := e.colTypes[tname]
 	if !ok {
 		return nil, fmt.Errorf("unknown table %s.%s", packName, tableName)
 	}
-	clauses, args := buildWhere(where, colTypes, ctx)
+	clauses, args, err := buildWhereStrict(where, colTypes, ctx, false)
+	if err != nil {
+		return nil, err
+	}
 	q := fmt.Sprintf(`SELECT * FROM "%s"`, tname)
 	if len(clauses) > 0 {
 		q += " WHERE " + strings.Join(clauses, " AND ")
 	}
-	if orderBy != "" {
-		q += " ORDER BY " + orderBy
+	if ob := strings.TrimSpace(orderBy); ob != "" {
+		if !reOrderBy.MatchString(ob) {
+			return nil, simHTTPError{status: http.StatusBadRequest, msg: fmt.Sprintf("invalid order_by expression %q", orderBy)}
+		}
+		q += " ORDER BY " + ob
 	}
 	if limit > 0 {
 		q += fmt.Sprintf(" LIMIT %d", limit)
@@ -1091,10 +1203,17 @@ func (e *Engine) selectRowsLocked(packName, tableName string, where map[string]s
 }
 
 func (e *Engine) updateRowsLocked(packName, tableName string, where map[string]string, set map[string]any, ctx *EvalContext) ([]map[string]any, error) {
+	if !reSQLIdent.MatchString(tableName) {
+		return nil, simHTTPError{status: http.StatusBadRequest, msg: fmt.Sprintf("invalid table identifier %q", tableName)}
+	}
 	tname := sqlTableName(packName, tableName)
 	colTypes, ok := e.colTypes[tname]
 	if !ok {
 		return nil, fmt.Errorf("unknown table %s.%s", packName, tableName)
+	}
+	whereClauses, whereArgs, err := buildWhereStrict(where, colTypes, ctx, true)
+	if err != nil {
+		return nil, err
 	}
 	var setClauses []string
 	var args []any
@@ -1105,7 +1224,7 @@ func (e *Engine) updateRowsLocked(packName, tableName string, where map[string]s
 	sort.Strings(keys)
 	for _, col := range keys {
 		ct, valid := colTypes[col]
-		if !valid {
+		if !valid || !reSQLIdent.MatchString(col) {
 			continue
 		}
 		val, present := EvalValue(set[col], ctx)
@@ -1115,7 +1234,6 @@ func (e *Engine) updateRowsLocked(packName, tableName string, where map[string]s
 		setClauses = append(setClauses, fmt.Sprintf(`"%s" = ?`, col))
 		args = append(args, encodeSQLValue(ct, val))
 	}
-	whereClauses, whereArgs := buildWhere(where, colTypes, ctx)
 	if len(setClauses) > 0 {
 		q := fmt.Sprintf(`UPDATE "%s" SET %s`, tname, strings.Join(setClauses, ", "))
 		if len(whereClauses) > 0 {
@@ -1135,12 +1253,18 @@ func (e *Engine) updateRowsLocked(packName, tableName string, where map[string]s
 }
 
 func (e *Engine) deleteRowsLocked(packName, tableName string, where map[string]string, ctx *EvalContext) (int64, error) {
+	if !reSQLIdent.MatchString(tableName) {
+		return 0, simHTTPError{status: http.StatusBadRequest, msg: fmt.Sprintf("invalid table identifier %q", tableName)}
+	}
 	tname := sqlTableName(packName, tableName)
 	colTypes, ok := e.colTypes[tname]
 	if !ok {
 		return 0, fmt.Errorf("unknown table %s.%s", packName, tableName)
 	}
-	clauses, args := buildWhere(where, colTypes, ctx)
+	clauses, args, err := buildWhereStrict(where, colTypes, ctx, true)
+	if err != nil {
+		return 0, err
+	}
 	q := fmt.Sprintf(`DELETE FROM "%s"`, tname)
 	if len(clauses) > 0 {
 		q += " WHERE " + strings.Join(clauses, " AND ")
@@ -1272,12 +1396,45 @@ func (e *Engine) consumeMatchingFaultLocked(packName, method string, reqSegs []s
 }
 
 func (e *Engine) recordLedgerLocked(entry LedgerEntry) {
+	// Redact sensitive headers.
+	if len(entry.Headers) > 0 {
+		redacted := make(map[string]string, len(entry.Headers))
+		for k, v := range entry.Headers {
+			if sensitiveHdrNames[strings.ToLower(k)] {
+				redacted[k] = "[REDACTED]"
+			} else {
+				redacted[k] = v
+			}
+		}
+		entry.Headers = redacted
+	}
+	// Cap stored ledger body size.
+	if entry.Body != nil {
+		if b, err := json.Marshal(entry.Body); err == nil && len(b) > maxLedgerBodyBytes {
+			entry.Body = map[string]any{
+				"_truncated": true,
+				"_bytes":     len(b),
+				"_preview":   string(b[:maxLedgerBodyBytes]),
+			}
+		}
+	}
+	if len(e.ledger) >= maxLedgerEntries {
+		e.ledger = append(e.ledger[len(e.ledger)-maxLedgerEntries+1:], entry)
+		return
+	}
 	e.ledger = append(e.ledger, entry)
 }
 
-func buildWhere(where map[string]string, colTypes map[string]string, ctx *EvalContext) ([]string, []any) {
+func isMaxBytesError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "http: request body too large")
+}
+
+func buildWhereStrict(where map[string]string, colTypes map[string]string, ctx *EvalContext, requireAll bool) ([]string, []any, error) {
 	if len(where) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	keys := make([]string, 0, len(where))
 	for k := range where {
@@ -1287,18 +1444,41 @@ func buildWhere(where map[string]string, colTypes map[string]string, ctx *EvalCo
 	var clauses []string
 	var args []any
 	for _, col := range keys {
+		if !reSQLIdent.MatchString(col) {
+			return nil, nil, simHTTPError{status: http.StatusBadRequest, msg: fmt.Sprintf("invalid where column identifier %q", col)}
+		}
 		ct, ok := colTypes[col]
 		if !ok {
+			if requireAll {
+				return nil, nil, simHTTPError{status: http.StatusBadRequest, msg: fmt.Sprintf("unknown filter column %q", col)}
+			}
 			continue
 		}
+		rawTmpl := strings.TrimSpace(where[col])
 		val, present := EvalValue(where[col], ctx)
+
+		// Detect empty/missing filter values cleanly.
 		if !present || val == nil || val == "" {
+			if requireAll {
+				return nil, nil, simHTTPError{status: http.StatusBadRequest, msg: fmt.Sprintf("missing required filter %q", col)}
+			}
+			if m := reParamsTemplate.FindStringSubmatch(rawTmpl); len(m) == 2 {
+				return nil, nil, simHTTPError{status: http.StatusBadRequest, msg: fmt.Sprintf("missing required path parameter %q", m[1])}
+			}
+			if m := reQueryTemplate.FindStringSubmatch(rawTmpl); len(m) == 2 {
+				if _, supplied := ctx.Query[m[1]]; supplied {
+					// Explicit empty query param (?customer=) matches empty string instead of all rows.
+					clauses = append(clauses, fmt.Sprintf(`"%s" = ?`, col))
+					args = append(args, "")
+				}
+				continue
+			}
 			continue
 		}
 		clauses = append(clauses, fmt.Sprintf(`"%s" = ?`, col))
 		args = append(args, encodeSQLValue(ct, val))
 	}
-	return clauses, args
+	return clauses, args, nil
 }
 
 func encodeSQLValue(colType string, v any) any {

@@ -19,7 +19,10 @@ import (
 	"github.com/butttons/rig/packs"
 )
 
-const maxSpecBytes = 16 << 20 // 16 MiB safety cap
+const (
+	maxSpecBytes     = 16 << 20 // 16 MiB safety cap
+	maxExpandedNodes = 4096     // prevent exponential $ref DAG expansion
+)
 
 var specMethodOrder = []string{"GET", "POST", "PUT", "PATCH", "DELETE"}
 
@@ -649,8 +652,17 @@ func resolveRef(doc map[string]any, ref string) (map[string]any, error) {
 }
 
 func resolveSchema(doc, raw map[string]any, visited map[string]bool) (map[string]any, error) {
+	budget := maxExpandedNodes
+	return resolveSchemaBudget(doc, raw, visited, &budget)
+}
+
+func resolveSchemaBudget(doc, raw map[string]any, visited map[string]bool, budget *int) (map[string]any, error) {
 	if len(raw) == 0 {
 		return nil, nil
+	}
+	*budget--
+	if *budget < 0 {
+		return nil, fmt.Errorf("OpenAPI schema expansion exceeded maximum node budget (%d)", maxExpandedNodes)
 	}
 	if ref, ok := raw["$ref"].(string); ok && ref != "" {
 		if visited[ref] {
@@ -665,7 +677,7 @@ func resolveSchema(doc, raw map[string]any, visited map[string]bool) (map[string
 			next[k] = v
 		}
 		next[ref] = true
-		return resolveSchema(doc, target, next)
+		return resolveSchemaBudget(doc, target, next, budget)
 	}
 
 	out := make(map[string]any, len(raw))
@@ -676,7 +688,7 @@ func resolveSchema(doc, raw map[string]any, visited map[string]bool) (map[string
 				resolvedProps := make(map[string]any, len(pm))
 				for pk, pv := range pm {
 					if ps, ok := pv.(map[string]any); ok {
-						rs, err := resolveSchema(doc, ps, visited)
+						rs, err := resolveSchemaBudget(doc, ps, visited, budget)
 						if err != nil {
 							return nil, err
 						}
@@ -689,7 +701,7 @@ func resolveSchema(doc, raw map[string]any, visited map[string]bool) (map[string
 			}
 		case "items":
 			if im, ok := v.(map[string]any); ok {
-				rs, err := resolveSchema(doc, im, visited)
+				rs, err := resolveSchemaBudget(doc, im, visited, budget)
 				if err != nil {
 					return nil, err
 				}
@@ -702,7 +714,7 @@ func resolveSchema(doc, raw map[string]any, visited map[string]bool) (map[string
 				resolvedArr := make([]any, 0, len(arr))
 				for _, elem := range arr {
 					if em, ok := elem.(map[string]any); ok {
-						rs, err := resolveSchema(doc, em, visited)
+						rs, err := resolveSchemaBudget(doc, em, visited, budget)
 						if err != nil {
 							return nil, err
 						}
@@ -1012,8 +1024,12 @@ func SyncPack(opts SyncPackOptions) (*SyncResult, error) {
 			relSource = specPath
 		}
 	}
-	if _, err := resolveSpecPath(relSource, absOut, configDir); err != nil {
+	resolvedPath, err := resolveSpecPath(relSource, absOut, configDir)
+	if err != nil {
 		return nil, fmt.Errorf("OpenAPI spec %q is outside the pack/config directory: %w", specPath, err)
+	}
+	if resolvedPath != realSpec {
+		return nil, fmt.Errorf("spec.source %q resolves to a different file (%q) than %q (shadowed file mismatch)", relSource, resolvedPath, realSpec)
 	}
 
 	desc := fmt.Sprintf("Generated from OpenAPI spec %s", filepath.Base(specPath))

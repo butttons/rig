@@ -26,6 +26,7 @@ func (e ValidationError) Error() string {
 var (
 	rePackName  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 	reIdent     = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	reOrderBy   = regexp.MustCompile(`(?i)^[a-z_][a-z0-9_]*(\s+(asc|desc))?(\s*,\s*[a-z_][a-z0-9_]*(\s+(asc|desc))?)*$`)
 	reFlowID    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 	reSHA256    = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	validOps    = map[string]bool{"select": true, "insert": true, "update": true, "delete": true, "static": true, "sse": true}
@@ -147,6 +148,25 @@ func ValidateConfig(file string, cfg *Config) []ValidationError {
 	}
 	for i, pr := range cfg.Probes {
 		errs = append(errs, validateProbeSpec(file, fmt.Sprintf("/probes/%d", i), pr)...)
+	}
+	for name, ext := range cfg.Extensions {
+		ptr := "/extensions/" + escapePointer(name)
+		if !rePackName.MatchString(name) {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: ptr,
+				Message: fmt.Sprintf("invalid extension name %q (must match ^[a-z0-9][a-z0-9_-]*$)", name),
+				Hint:    `use a lowercase slug like "custom-auth" or "audit-log"`,
+			})
+		}
+		if strings.TrimSpace(ext.Command) == "" {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: ptr + "/command",
+				Message: "extension command is required",
+				Hint:    `set "command": "rig-ext-example"`,
+			})
+		}
 	}
 	return errs
 }
@@ -336,6 +356,14 @@ func ValidatePack(file string, p *Pack) []ValidationError {
 				Pointer: ptr + "/status",
 				Message: fmt.Sprintf("invalid HTTP status %d", r.Status),
 				Hint:    "use a valid HTTP status code between 100 and 599",
+			})
+		}
+		if ob := strings.TrimSpace(r.OrderBy); ob != "" && !reOrderBy.MatchString(ob) {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: ptr + "/order_by",
+				Message: fmt.Sprintf("invalid order_by expression %q", r.OrderBy),
+				Hint:    `use column identifiers with optional ASC/DESC, e.g. "created_at DESC"`,
 			})
 		}
 		if r.Probe != nil {

@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/butttons/rig/internal/config"
@@ -774,6 +776,23 @@ func TestSpecSecurityAndEdgeCases(t *testing.T) {
 			ConfigDir: repoDir,
 		}); err == nil {
 			t.Fatalf("expected error for spec outside canonical config root")
+		}
+	})
+
+	// High #7: exponential $ref DAG expansion budget cap
+	t.Run("reject_ref_dag_expansion_bomb", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString(`{"openapi":"3.1.0","info":{"title":"Bomb","version":"1.0"},"paths":{"/x":{"get":{"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/N0"}}}}}}}},"components":{"schemas":{`)
+		for i := 0; i < 14; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, `"N%d":{"type":"object","properties":{"a":{"$ref":"#/components/schemas/N%d"},"b":{"$ref":"#/components/schemas/N%d"}}}`, i, i+1, i+1)
+		}
+		b.WriteString(`,"N14":{"type":"string"}}}}`)
+		sp, _ := writeTempSpec(t, tmp, "bomb.json", b.String())
+		if _, err := SyncPackFromOpenAPI(sp, "bomb", filepath.Join(tmp, "bomb.jsonc"), ""); err == nil || !strings.Contains(err.Error(), "node budget") {
+			t.Fatalf("expected node budget error for exponential $ref DAG, got %v", err)
 		}
 	})
 }

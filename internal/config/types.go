@@ -22,9 +22,17 @@ type Config struct {
 	Mote        *MoteConfig              `json:"mote,omitempty"`
 	PgProxy     *PgProxyConfig           `json:"pg_proxy,omitempty"`
 	Sim         *SimConfig               `json:"sim,omitempty"`
-	Surfaces    map[string]SurfaceConfig `json:"surfaces,omitempty"`
-	Actors      map[string]ActorConfig   `json:"actors,omitempty"`
-	Probes      []ProbeSpec              `json:"probes,omitempty"`
+	Surfaces    map[string]SurfaceConfig   `json:"surfaces,omitempty"`
+	Actors      map[string]ActorConfig     `json:"actors,omitempty"`
+	Probes      []ProbeSpec                `json:"probes,omitempty"`
+	Extensions  map[string]ExtensionConfig `json:"extensions,omitempty"`
+}
+
+// ExtensionConfig configures a rig-ext-* external extension plugin.
+type ExtensionConfig struct {
+	Command string         `json:"command"`
+	Args    []string       `json:"args,omitempty"`
+	Config  map[string]any `json:"config,omitempty"`
 }
 
 // ProbeSpec defines a read-only live drift-detection probe against an upstream endpoint.

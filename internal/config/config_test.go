@@ -55,6 +55,58 @@ func TestValidatePackErrors(t *testing.T) {
 	}
 }
 
+func TestHardeningConfigAndJSONSchema(t *testing.T) {
+	// order_by validation
+	badPack := &Pack{
+		Name:   "ob-test",
+		Tables: []TableSpec{{Name: "items", Columns: []ColumnSpec{{Name: "id", Type: "TEXT"}}}},
+		Routes: []RouteSpec{{Method: "GET", Path: "/items", Op: "select", Table: "items", OrderBy: "id; DROP TABLE items"}},
+	}
+	if errs := ValidatePack("ob.jsonc", badPack); len(errs) == 0 {
+		t.Fatalf("expected validation error for unsafe order_by")
+	}
+	okPack := &Pack{
+		Name:   "ob-test",
+		Tables: []TableSpec{{Name: "items", Columns: []ColumnSpec{{Name: "id", Type: "TEXT"}, {Name: "created_at", Type: "TEXT"}}}},
+		Routes: []RouteSpec{{Method: "GET", Path: "/items", Op: "select", Table: "items", OrderBy: "created_at DESC, id ASC"}},
+	}
+	if errs := ValidatePack("ob.jsonc", okPack); len(errs) != 0 {
+		t.Fatalf("expected valid order_by to pass, got %v", errs)
+	}
+
+	// extensions validation
+	badCfg := &Config{
+		Extensions: map[string]ExtensionConfig{"Bad Name!": {Command: ""}},
+	}
+	if errs := ValidateConfig("rig.jsonc", badCfg); len(errs) < 2 {
+		t.Fatalf("expected >=2 errors for invalid extension config, got %v", errs)
+	}
+	okCfg := &Config{
+		Extensions: map[string]ExtensionConfig{"audit-log": {Command: "rig-ext-audit", Args: []string{"--strict"}}},
+	}
+	if errs := ValidateConfig("rig.jsonc", okCfg); len(errs) != 0 {
+		t.Fatalf("expected valid extension config to pass, got %v", errs)
+	}
+
+	// additionalProperties: false
+	strictSchema := map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties":           map[string]any{"id": map[string]any{"type": "string"}},
+	}
+	if v := ValidateJSONSchema("$", strictSchema, map[string]any{"id": "1", "extra": "nope"}); len(v) != 1 || v[0].Path != "$.extra" {
+		t.Fatalf("expected additionalProperties violation at $.extra, got %+v", v)
+	}
+
+	// SchemaAllowsNull with enum containing null and allOf
+	if !SchemaAllowsNull(map[string]any{"enum": []any{"a", nil}}) {
+		t.Fatalf("expected SchemaAllowsNull true for enum containing null")
+	}
+	if !SchemaAllowsNull(map[string]any{"allOf": []any{map[string]any{"type": "null"}}}) {
+		t.Fatalf("expected SchemaAllowsNull true for allOf containing null")
+	}
+}
+
 func TestValidateFlowErrors(t *testing.T) {
 	f := &Flow{
 		ID: "Bad Flow",
