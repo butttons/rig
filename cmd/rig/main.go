@@ -976,6 +976,7 @@ func cmdPack(args []string) int {
 
 func cmdPackSync(args []string) int {
 	fs := flag.NewFlagSet("pack sync", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "optional path to rig.jsonc (defaults to nearest rig.jsonc walking up from --out)")
 	fromOpenAPI := fs.String("from-openapi", "", "path to local OpenAPI 3.0/3.1 JSON spec")
 	name := fs.String("name", "", "generated pack name (lowercase slug)")
 	out := fs.String("out", "", "output .jsonc pack file path")
@@ -983,7 +984,7 @@ func cmdPackSync(args []string) int {
 	asJSON := fs.Bool("json", false, "output structured JSON summary")
 	full := fs.Bool("full", false, "disable head+tail stdout bounding")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig pack sync --from-openapi <spec.json> --name <pack-name> --out <path.jsonc>")
+		return printCLIError(os.Stderr, err.Error(), "rig pack sync --from-openapi <spec.json> --name <pack-name> --out <path.jsonc> [--config rig.jsonc]")
 	}
 	if strings.TrimSpace(*fromOpenAPI) == "" || strings.TrimSpace(*name) == "" || strings.TrimSpace(*out) == "" {
 		return printCLIError(
@@ -994,7 +995,17 @@ func cmdPackSync(args []string) int {
 		)
 	}
 
-	res, err := probe.SyncPackFromOpenAPI(*fromOpenAPI, *name, *out, *basePath)
+	configDir := ""
+	if strings.TrimSpace(*cfgPath) != "" {
+		configDir = filepath.Dir(*cfgPath)
+	}
+	res, err := probe.SyncPack(probe.SyncPackOptions{
+		SpecPath:  *fromOpenAPI,
+		PackName:  *name,
+		OutPath:   *out,
+		BasePath:  *basePath,
+		ConfigDir: configDir,
+	})
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "check the OpenAPI JSON path, pack name slug, and output path", "rig guide packs")
 	}

@@ -917,9 +917,31 @@ func firstSchemaType(schema map[string]any) string {
 	return ""
 }
 
+// SyncPackOptions configures SyncPack.
+type SyncPackOptions struct {
+	SpecPath  string
+	PackName  string
+	OutPath   string
+	BasePath  string
+	ConfigDir string
+}
+
 // SyncPackFromOpenAPI reads a local OpenAPI 3.0 / 3.1 JSON spec, computes its
 // SHA-256 digest, and atomically writes a valid, zero-drift .jsonc simulator pack.
 func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncResult, error) {
+	return SyncPack(SyncPackOptions{
+		SpecPath: specPath,
+		PackName: packName,
+		OutPath:  outPath,
+		BasePath: basePath,
+	})
+}
+
+// SyncPack reads a local OpenAPI 3.0 / 3.1 JSON spec, verifies spec.source
+// containment with the exact same resolveSpecPath logic used by `rig probe --spec`,
+// and atomically writes a valid, zero-drift .jsonc simulator pack.
+func SyncPack(opts SyncPackOptions) (*SyncResult, error) {
+	specPath, packName, outPath, basePath := opts.SpecPath, opts.PackName, opts.OutPath, opts.BasePath
 	raw, err := readBoundedRegularFile(specPath)
 	if err != nil {
 		return nil, fmt.Errorf("read OpenAPI spec %q: %w", specPath, err)
@@ -936,7 +958,8 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 	sum := sha256.Sum256(raw)
 	sha := hex.EncodeToString(sum[:])
 
-	// Compute relative spec.source path from outPath's directory and verify containment.
+	// Compute relative spec.source and verify containment with resolveSpecPath
+	// (100% parity with `rig probe --spec`).
 	absSpec, err := filepath.Abs(specPath)
 	if err != nil {
 		absSpec = specPath
@@ -946,29 +969,52 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 		absOut = outPath
 	}
 	outDir := filepath.Dir(absOut)
+	configDir := strings.TrimSpace(opts.ConfigDir)
+	if configDir == "" {
+		configDir = discoverConfigDir(outDir)
+	}
+	if configDir != "" {
+		if absCfg, err := filepath.Abs(configDir); err == nil {
+			configDir = absCfg
+		}
+	}
+
 	realSpec := absSpec
 	if rs, err := filepath.EvalSymlinks(absSpec); err == nil {
 		realSpec = rs
 	}
-	allowed := false
-	for _, root := range []string{outDir, filepath.Dir(outDir)} {
-		realRoot := root
-		if rr, err := filepath.EvalSymlinks(root); err == nil {
-			realRoot = rr
+	realOutDir := outDir
+	if ro, err := filepath.EvalSymlinks(outDir); err == nil {
+		realOutDir = ro
+	}
+
+	relSource := ""
+	if isWithinDir(realOutDir, realSpec) {
+		if r, err := filepath.Rel(outDir, absSpec); err == nil {
+			relSource = filepath.ToSlash(r)
 		}
-		if isWithinDir(realRoot, realSpec) {
-			allowed = true
-			break
+	} else if configDir != "" {
+		realCfgDir := configDir
+		if rc, err := filepath.EvalSymlinks(configDir); err == nil {
+			realCfgDir = rc
+		}
+		if isWithinDir(realCfgDir, realSpec) {
+			if r, err := filepath.Rel(configDir, absSpec); err == nil {
+				relSource = filepath.ToSlash(r)
+			}
 		}
 	}
-	if !allowed {
-		return nil, fmt.Errorf("OpenAPI spec %q is outside the pack/config directory %q; copy it into the pack or config directory first", specPath, outDir)
+	if relSource == "" {
+		// Fall back to relative path from outDir for error reporting, then verify via resolveSpecPath.
+		if r, err := filepath.Rel(outDir, absSpec); err == nil {
+			relSource = filepath.ToSlash(r)
+		} else {
+			relSource = specPath
+		}
 	}
-	relSource, err := filepath.Rel(outDir, absSpec)
-	if err != nil {
-		relSource = specPath
+	if _, err := resolveSpecPath(relSource, absOut, configDir); err != nil {
+		return nil, fmt.Errorf("OpenAPI spec %q is outside the pack/config directory: %w", specPath, err)
 	}
-	relSource = filepath.ToSlash(relSource)
 
 	desc := fmt.Sprintf("Generated from OpenAPI spec %s", filepath.Base(specPath))
 	if info, ok := doc["info"].(map[string]any); ok {
@@ -1063,6 +1109,21 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 		OutPath:    outPath,
 		Routes:     len(pack.Routes),
 	}, nil
+}
+
+func discoverConfigDir(startDir string) string {
+	dir := filepath.Clean(startDir)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "rig.jsonc")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return filepath.Dir(startDir)
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

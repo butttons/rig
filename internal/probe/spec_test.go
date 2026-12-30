@@ -176,8 +176,8 @@ func TestSyncPackFromOpenAPIRoundTrip(t *testing.T) {
 	if res.Routes != 4 {
 		t.Fatalf("expected 4 routes (GET/POST /v1/widgets, GET/DELETE /v1/widgets/:widgetId), got %d", res.Routes)
 	}
-	if res.SpecSource != "../openapi.json" {
-		t.Fatalf("expected relative spec source ../openapi.json, got %q", res.SpecSource)
+	if res.SpecSource != "openapi.json" {
+		t.Fatalf("expected relative spec source openapi.json, got %q", res.SpecSource)
 	}
 
 	pack, err := config.LoadPack(outPath)
@@ -724,6 +724,56 @@ func TestSpecSecurityAndEdgeCases(t *testing.T) {
 		out := filepath.Join(tmp, "packs", "escaped.jsonc")
 		if _, err := SyncPackFromOpenAPI(outsideSpec, "escaped", out, ""); err == nil {
 			t.Fatalf("expected error when --from-openapi is outside pack/config root")
+		}
+	})
+
+	// R3: Canonical layout (<tmp>/rig.jsonc, <tmp>/openapi.json, --out <tmp>/rig/packs/canonical.jsonc)
+	t.Run("canonical_grandparent_config_root", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "rig.jsonc"), []byte(`{"name":"canonical"}`), 0o644); err != nil {
+			t.Fatalf("write rig.jsonc: %v", err)
+		}
+		sp, _ := writeTempSpec(t, repoDir, "openapi.json", sampleOpenAPI31)
+		out := filepath.Join(repoDir, "rig", "packs", "canonical.jsonc")
+		res, err := SyncPack(SyncPackOptions{
+			SpecPath:  sp,
+			PackName:  "canonical",
+			OutPath:   out,
+			ConfigDir: repoDir,
+		})
+		if err != nil {
+			t.Fatalf("SyncPack canonical: %v", err)
+		}
+		if res.SpecSource != "openapi.json" {
+			t.Fatalf("expected spec.source openapi.json, got %q", res.SpecSource)
+		}
+		pk, err := config.LoadPack(out)
+		if err != nil {
+			t.Fatalf("LoadPack: %v", err)
+		}
+		rep, err := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: pk, Source: out}}, BaseDir: repoDir})
+		if err != nil {
+			t.Fatalf("RunSpec: %v", err)
+		}
+		if !rep.OK || rep.Passed != 1 || rep.Drifted != 0 {
+			raw, _ := json.MarshalIndent(rep, "", "  ")
+			t.Fatalf("expected 0 drift for canonical layout, got:\n%s", raw)
+		}
+
+		// Also verify auto-discovery of rig.jsonc walking up from outDir.
+		outAuto := filepath.Join(repoDir, "rig", "packs", "canonical-auto.jsonc")
+		if _, err := SyncPackFromOpenAPI(sp, "canonical-auto", outAuto, ""); err != nil {
+			t.Fatalf("SyncPackFromOpenAPI auto-discover rig.jsonc: %v", err)
+		}
+
+		// Outside repoDir is still rejected even when ConfigDir is explicitly set.
+		if _, err := SyncPack(SyncPackOptions{
+			SpecPath:  outsideSpec,
+			PackName:  "outside",
+			OutPath:   filepath.Join(repoDir, "rig", "packs", "outside.jsonc"),
+			ConfigDir: repoDir,
+		}); err == nil {
+			t.Fatalf("expected error for spec outside canonical config root")
 		}
 	})
 }
