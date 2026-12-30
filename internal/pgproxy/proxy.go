@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -227,38 +228,76 @@ func connIdentityKey(startup *pgproto3.StartupMessage) string {
 	return b.String()
 }
 
-func stripLeadingSQLComments(sql string) string {
-	s := strings.TrimSpace(sql)
-	for len(s) > 0 {
-		if strings.HasPrefix(s, "--") {
-			if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-				s = strings.TrimSpace(s[nl+1:])
-				continue
+var reSetConfig = regexp.MustCompile(`(?i)\bset_config\s*\(`)
+
+func normalizeSQLForInspection(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	n := len(sql)
+	inSingle := false
+	for i := 0; i < n; {
+		ch := sql[i]
+		if inSingle {
+			b.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < n && sql[i+1] == '\'' {
+					b.WriteByte('\'')
+					i += 2
+					continue
+				}
+				inSingle = false
 			}
-			return ""
+			i++
+			continue
 		}
-		if strings.HasPrefix(s, "/*") {
-			if end := strings.Index(s[2:], "*/"); end >= 0 {
-				s = strings.TrimSpace(s[end+4:])
-				continue
+		if ch == '\'' {
+			inSingle = true
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < n && sql[i+1] == '-' {
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
 			}
-			return ""
+			b.WriteByte(' ')
+			continue
 		}
-		break
+		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if sql[i] == '/' && i+1 < n && sql[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if sql[i] == '*' && i+1 < n && sql[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
+				i++
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(ch)
+		i++
 	}
-	return s
+	return b.String()
 }
 
 func isSessionMutatingQuery(sql string) bool {
-	s := stripLeadingSQLComments(sql)
-	if s == "" {
+	norm := normalizeSQLForInspection(sql)
+	if strings.TrimSpace(norm) == "" {
 		return false
 	}
-	upper := strings.ToUpper(s)
-	if strings.Contains(upper, "SET_CONFIG(") {
+	if reSetConfig.MatchString(norm) {
 		return true
 	}
-	fields := strings.Fields(upper)
+	fields := strings.Fields(strings.ToUpper(norm))
 	if len(fields) == 0 {
 		return false
 	}
@@ -422,7 +461,7 @@ ready:
 			return
 
 		case *pgproto3.Query:
-			if err := p.handleSimpleQuery(clientConn, upConn, backend, frontend, baseConnKey, connID, &sessionEpoch, m, &txStatus); err != nil {
+			if err := p.handleSimpleQuery(clientConn, upConn, backend, frontend, baseConnKey, connID, &sessionEpoch, upstreamParsed, m, &txStatus); err != nil {
 				return
 			}
 
@@ -488,7 +527,7 @@ const (
 	expectExecuteDone
 )
 
-func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend, baseConnKey string, connID uint64, sessionEpoch *uint64, q *pgproto3.Query, txStatus *byte) error {
+func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend, baseConnKey string, connID uint64, sessionEpoch *uint64, upstreamParsed map[string]string, q *pgproto3.Query, txStatus *byte) error {
 	sql := q.String
 	if isSessionMutatingQuery(sql) {
 		*sessionEpoch++
@@ -519,6 +558,8 @@ func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3
 	if _, err := upConn.Write(raw); err != nil {
 		return err
 	}
+	// Per PG protocol, a simple Query destroys the unnamed prepared statement upstream.
+	delete(upstreamParsed, "")
 
 	wire, hadErr, hadCopy, overflow, readyTx, err := relayUntilReady(clientConn, upConn, backend, frontend)
 	if err != nil {
@@ -756,20 +797,17 @@ func (p *Proxy) handleExtendedBatch(
 	}
 
 	// If a standalone Bind references "" and upstreamParsed[""] drifted from prepared[""]
-	// (e.g. due to a prior cached Parse("")), sync unnamed statement upstream first.
-	var outBuf []byte
-	syncedUnnamed := false
+	// (e.g. due to a prior cached Parse("") or simple Query), resync unnamed statement
+	// upstream internally WITHOUT leaking an unexpected ParseComplete to the client.
 	if usesUnnamedBind && prepared[""] != "" && prepared[""] != upstreamParsed[""] {
-		syncParse := &pgproto3.Parse{Name: "", Query: prepared[""]}
-		var err error
-		outBuf, err = syncParse.Encode(outBuf)
-		if err != nil {
+		if err := syncUnnamedStatement(upConn, frontend, prepared[""], txStatus); err != nil {
 			return err
 		}
-		syncedUnnamed = true
+		upstreamParsed[""] = prepared[""]
 	}
 
 	// Forward full batch to upstream.
+	var outBuf []byte
 	for _, m := range batch {
 		var err error
 		outBuf, err = m.Encode(outBuf)
@@ -785,11 +823,6 @@ func (p *Proxy) handleExtendedBatch(
 	if err != nil {
 		return err
 	}
-	if syncedUnnamed {
-		// Consume the extra ParseComplete synthesized for our prepended Parse("", ...)
-		// is already included in wire; keep upstreamParsed[""] in sync.
-		upstreamParsed[""] = prepared[""]
-	}
 	if readyTx != 0 {
 		*txStatus = readyTx
 	}
@@ -800,6 +833,38 @@ func (p *Proxy) handleExtendedBatch(
 		}
 	}
 	return nil
+}
+
+func syncUnnamedStatement(upConn net.Conn, frontend *pgproto3.Frontend, query string, txStatus *byte) error {
+	var buf []byte
+	var err error
+	buf, err = (&pgproto3.Parse{Name: "", Query: query}).Encode(buf)
+	if err != nil {
+		return err
+	}
+	buf, err = (&pgproto3.Sync{}).Encode(buf)
+	if err != nil {
+		return err
+	}
+	if _, err := upConn.Write(buf); err != nil {
+		return err
+	}
+	var parseErr error
+	for {
+		msg, err := frontend.Receive()
+		if err != nil {
+			return err
+		}
+		switch m := msg.(type) {
+		case *pgproto3.ErrorResponse:
+			parseErr = fmt.Errorf("unnamed prepare sync error: %s", m.Message)
+		case *pgproto3.ReadyForQuery:
+			if m.TxStatus != 0 {
+				*txStatus = m.TxStatus
+			}
+			return parseErr
+		}
+	}
 }
 
 func applyUpstreamPreparedState(batch []pgproto3.FrontendMessage, upstreamParsed map[string]string) {

@@ -1625,7 +1625,7 @@ func annotateConnRefused(surface string, err error) error {
 	return err
 }
 
-var reJSONSecretField = regexp.MustCompile(`(?i)"([^"]*(?:token|secret|password|passwd|api_?key|credential|authorization|cookie|jwt|session)[^"]*)"\s*:\s*"([^"]+)"`)
+var reJSONSecretField = regexp.MustCompile(`(?i)"([^"]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization|cookie|jwt|session)[^"]*)"\s*:\s*"([^"]+)"`)
 
 func collectSecrets(cfg *config.Config) []string {
 	if cfg == nil {
@@ -1647,6 +1647,16 @@ func collectSecrets(cfg *config.Config) []string {
 		if lk == "authorization" || lk == "proxy-authorization" {
 			if parts := strings.Fields(v); len(parts) >= 2 {
 				add(parts[1])
+			}
+		}
+		if lk == "cookie" {
+			for _, pair := range strings.Split(v, ";") {
+				if _, val, ok := strings.Cut(pair, "="); ok {
+					val = strings.TrimSpace(val)
+					if len(val) >= 8 {
+						add(val)
+					}
+				}
 			}
 		}
 	}

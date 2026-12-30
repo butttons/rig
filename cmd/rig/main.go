@@ -407,7 +407,7 @@ func cmdSim(args []string) int {
 		return handleFlagErr(err, "rig sim [--listen 127.0.0.1:18080] | rig sim probe <pack> <METHOD> <path>")
 	}
 
-	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect config errors", "rig validate")
 	}
