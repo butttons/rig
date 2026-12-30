@@ -27,6 +27,7 @@ var (
 	rePackName  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 	reIdent     = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	reFlowID    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+	reSHA256    = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	validOps    = map[string]bool{"select": true, "insert": true, "update": true, "delete": true, "static": true, "sse": true}
 	validMethod = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true, "OPTIONS": true}
 	validSigner = map[string]bool{"hmac-sha256": true, "stripe": true, "meta": true}
@@ -217,6 +218,24 @@ func ValidatePack(file string, p *Pack) []ValidationError {
 			Message: fmt.Sprintf("invalid pack name %q (must match ^[a-z0-9][a-z0-9_-]*$)", p.Name),
 			Hint:    `use a lowercase slug like "stripe" or "meta-graph"`,
 		})
+	}
+	if p.Spec != nil {
+		if strings.TrimSpace(p.Spec.Source) == "" {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: "/spec/source",
+				Message: "spec.source is required when spec is specified",
+				Hint:    `set "source": "openapi.json" relative to the pack or config directory`,
+			})
+		}
+		if s := strings.TrimSpace(p.Spec.SHA256); s != "" && !reSHA256.MatchString(s) {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: "/spec/sha256",
+				Message: fmt.Sprintf("invalid spec.sha256 %q (expected 64-character hex SHA-256)", p.Spec.SHA256),
+				Hint:    `compute it with sha256sum or regenerate the pack via rig pack sync`,
+			})
+		}
 	}
 
 	tables := map[string]bool{}

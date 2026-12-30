@@ -28,6 +28,8 @@ type Options struct {
 	Config    *config.Config
 	Packs     []packs.LoadedPack
 	Live      bool
+	Spec      bool
+	BaseDir   string
 	Client    *http.Client
 	LookupEnv func(string) (string, bool)
 }
@@ -67,11 +69,14 @@ type Report struct {
 	Checks     []CheckResult `json:"checks"`
 }
 
-// Run executes either offline structural pack verification (default) or live
-// read-only upstream drift detection (--live).
+// Run executes offline structural pack verification (default), OpenAPI spec
+// contract verification (--spec), or live read-only upstream drift detection (--live).
 func Run(ctx context.Context, opts Options) (*Report, error) {
 	if opts.Live {
 		return RunLive(ctx, opts)
+	}
+	if opts.Spec {
+		return RunSpec(opts)
 	}
 	return RunOffline(opts)
 }
@@ -230,18 +235,19 @@ func RunOffline(opts Options) (*Report, error) {
 					_ = eng.Close()
 				}
 			}
+
+			// 5. If pack declares a local spec.source, automatically verify against it in offline mode.
+			if lp.Pack.Spec != nil {
+				src := strings.TrimSpace(lp.Pack.Spec.Source)
+				if src != "" && !strings.HasPrefix(src, "http://") && !strings.HasPrefix(src, "https://") {
+					cr.Findings = append(cr.Findings, checkPackSpec(lp, opts.BaseDir, secrets)...)
+				}
+			}
 		}
 
 		cr.DurationMS = time.Since(cStart).Milliseconds()
 		if len(cr.Findings) > 0 {
-			hasSchema := false
-			for _, f := range cr.Findings {
-				if f.Kind == "schema_violation" {
-					hasSchema = true
-					break
-				}
-			}
-			if hasSchema {
+			if hasDriftFinding(cr.Findings) {
 				cr.Status = "drift"
 				rep.Drifted++
 			} else {
@@ -628,78 +634,24 @@ func CompareShapes(path string, expected, actual any) []DriftFinding {
 	}
 }
 
-// ValidateJSONSchema validates a decoded JSON value against a lightweight subset
-// of JSON Schema (type, required, properties, items) without printing raw values.
+// ValidateJSONSchema validates a decoded JSON value against a subset of
+// JSON Schema / OpenAPI 3.0 & 3.1 without printing raw values.
 func ValidateJSONSchema(path string, schema map[string]any, val any) []DriftFinding {
-	if len(schema) == 0 {
+	violations := config.ValidateJSONSchema(path, schema, val)
+	if len(violations) == 0 {
 		return nil
 	}
-	var findings []DriftFinding
-	actType := jsonType(val)
-
-	if wantType, ok := schema["type"].(string); ok && wantType != "" {
-		if !schemaTypeMatches(wantType, val, actType) {
-			findings = append(findings, DriftFinding{
-				Kind:     "schema_violation",
-				Path:     path,
-				Expected: wantType,
-				Actual:   actType,
-				Message:  fmt.Sprintf("%s: schema expects type %s, got %s", path, wantType, actType),
-			})
-			return findings
+	findings := make([]DriftFinding, len(violations))
+	for i, v := range violations {
+		findings[i] = DriftFinding{
+			Kind:     "schema_violation",
+			Path:     v.Path,
+			Expected: v.Expected,
+			Actual:   v.Actual,
+			Message:  v.Message,
 		}
 	}
-
-	if obj, ok := val.(map[string]any); ok {
-		if reqRaw, ok := schema["required"].([]any); ok {
-			for _, r := range reqRaw {
-				if key, ok := r.(string); ok {
-					if _, exists := obj[key]; !exists {
-						findings = append(findings, DriftFinding{
-							Kind:     "schema_violation",
-							Path:     path + "." + key,
-							Expected: "present",
-							Actual:   "absent",
-							Message:  fmt.Sprintf("%s.%s: required property missing", path, key),
-						})
-					}
-				}
-			}
-		}
-		if props, ok := schema["properties"].(map[string]any); ok {
-			for _, k := range sortedKeys(props) {
-				subSchema, ok := props[k].(map[string]any)
-				if !ok {
-					continue
-				}
-				if v, exists := obj[k]; exists {
-					findings = append(findings, ValidateJSONSchema(path+"."+k, subSchema, v)...)
-				}
-			}
-		}
-	}
-
-	if arr, ok := val.([]any); ok {
-		if itemSchema, ok := schema["items"].(map[string]any); ok {
-			for i, elem := range arr {
-				findings = append(findings, ValidateJSONSchema(fmt.Sprintf("%s[%d]", path, i), itemSchema, elem)...)
-			}
-		}
-	}
-
 	return findings
-}
-
-func schemaTypeMatches(want string, val any, actual string) bool {
-	if want == actual {
-		return true
-	}
-	if want == "integer" && actual == "number" {
-		if f, ok := val.(float64); ok && f == float64(int64(f)) {
-			return true
-		}
-	}
-	return false
 }
 
 func jsonType(v any) string {

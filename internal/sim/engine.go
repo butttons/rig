@@ -659,6 +659,7 @@ func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
 func (e *Engine) handlePackRequest(w http.ResponseWriter, r *http.Request) {
 	rawBody, _ := io.ReadAll(r.Body)
 	parsedBody := parseRequestBody(r.Header.Get("Content-Type"), rawBody)
+	rawBodyTrimmed := bytes.TrimSpace(rawBody)
 
 	reqHeaders := make(map[string]string, len(r.Header))
 	for k, vals := range r.Header {
@@ -750,7 +751,60 @@ func (e *Engine) handlePackRequest(w http.ResponseWriter, r *http.Request) {
 		Now:     e.nowFn(),
 	}
 
-	status, respHeaders, respPayload, sseEvents, err := e.executeRouteLocked(matched, ctx)
+	var status int
+	var respHeaders map[string]string
+	var respPayload any
+	var sseEvents []config.SSEEventSpec
+
+	// Strict outbound request_schema validation (catches App -> Pack drift).
+	if len(matched.spec.RequestSchema) > 0 {
+		var reqVal any
+		var invalidJSON bool
+		if len(rawBodyTrimmed) == 0 {
+			reqVal = map[string]any{}
+		} else if err := json.Unmarshal(rawBodyTrimmed, &reqVal); err != nil {
+			invalidJSON = true
+		}
+		var violations []config.SchemaViolation
+		if invalidJSON {
+			violations = []config.SchemaViolation{{
+				Kind:     "type_mismatch",
+				Path:     "$",
+				Expected: "json",
+				Actual:   "invalid_json",
+				Message:  "$: request body is not valid JSON",
+			}}
+		} else {
+			violations = config.ValidateJSONSchema("$", matched.spec.RequestSchema, reqVal)
+		}
+		if len(violations) > 0 {
+			status = http.StatusUnprocessableEntity
+			respPayload = map[string]any{
+				"error":      "rig_request_schema_violation",
+				"pack":       matched.pack.Name,
+				"route":      strings.ToUpper(r.Method) + " " + matched.spec.Path,
+				"violations": violations,
+			}
+			if matched.spec.RecordLedger == nil || *matched.spec.RecordLedger {
+				e.recordLedgerLocked(LedgerEntry{
+					ID:      "req_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+					TS:      e.nowFn().Format(time.RFC3339Nano),
+					Pack:    matched.pack.Name,
+					Method:  r.Method,
+					Path:    reqPath,
+					Query:   r.URL.RawQuery,
+					Headers: reqHeaders,
+					Body:    parsedBody,
+					Status:  status,
+				})
+			}
+			writeJSON(w, status, respPayload)
+			return
+		}
+	}
+
+	var err error
+	status, respHeaders, respPayload, sseEvents, err = e.executeRouteLocked(matched, ctx)
 	if err != nil {
 		status = http.StatusBadRequest
 		respPayload = map[string]any{"error": err.Error()}

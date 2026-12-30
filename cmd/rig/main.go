@@ -53,6 +53,8 @@ func runCLI(args []string) int {
 		return cmdValidate(args[1:])
 	case "probe":
 		return cmdProbe(args[1:])
+	case "pack":
+		return cmdPack(args[1:])
 	case "doctor":
 		return cmdDoctor(args[1:])
 	case "sim":
@@ -853,14 +855,15 @@ func cmdProbe(args []string) int {
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
 	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
 	offline := fs.Bool("offline", false, "run offline structural & schema pack checks (default)")
+	spec := fs.Bool("spec", false, "verify packs against their declared OpenAPI 3.0/3.1 spec.source (offline)")
 	live := fs.Bool("live", false, "run read-only live upstream drift checks against simulated packs")
 	asJSON := fs.Bool("json", false, "output structured JSON report")
 	full := fs.Bool("full", false, "disable head+tail stdout bounding")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig probe [--config rig.jsonc] [--offline | --live] [--json]")
+		return printCLIError(os.Stderr, err.Error(), "rig probe [--config rig.jsonc] [--offline | --spec | --live] [--json]")
 	}
-	if *offline && *live {
-		return printCLIError(os.Stderr, "--offline and --live are mutually exclusive", "pass either --offline (default) or --live", "rig probe --offline", "rig probe --live")
+	if (*offline || *spec) && *live {
+		return printCLIError(os.Stderr, "--live cannot be combined with --offline or --spec", "pass one of --offline (default), --spec, or --live", "rig probe --offline", "rig probe --spec", "rig probe --live")
 	}
 
 	cfg, _, err := loadConfigOrDefault(*cfgPath)
@@ -874,9 +877,11 @@ func cmdProbe(args []string) int {
 	}
 
 	rep, err := probe.Run(context.Background(), probe.Options{
-		Config: cfg,
-		Packs:  loadedPacks,
-		Live:   *live,
+		Config:  cfg,
+		Packs:   loadedPacks,
+		Live:    *live,
+		Spec:    *spec && !*offline,
+		BaseDir: filepath.Dir(*cfgPath),
 	})
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate` and check probe configuration", "rig validate", "rig guide probe")
@@ -919,13 +924,20 @@ func cmdProbe(args []string) int {
 	}
 
 	var next []string
-	if rep.Mode == "offline" {
+	switch rep.Mode {
+	case "offline":
 		if rep.OK {
-			next = []string{"rig probe --live", "rig validate", "rig run"}
+			next = []string{"rig probe --spec", "rig probe --live", "rig validate"}
 		} else {
 			next = []string{"rig validate", "rig schema pack", "rig guide probe"}
 		}
-	} else {
+	case "spec":
+		if rep.OK {
+			next = []string{"rig validate", "rig probe --offline"}
+		} else {
+			next = []string{"rig probe --spec --json", "rig pack sync", "rig guide probe"}
+		}
+	default:
 		if rep.OK {
 			next = []string{"rig run", "rig probe --offline"}
 		} else {
@@ -936,5 +948,63 @@ func cmdProbe(args []string) int {
 	if !rep.OK {
 		return 1
 	}
+	return 0
+}
+
+func cmdPack(args []string) int {
+	if len(args) == 0 {
+		return printCLIError(
+			os.Stderr,
+			"missing pack subcommand",
+			"usage: rig pack sync --from-openapi <spec.json> --name <pack-name> --out <path.jsonc>",
+			"rig pack sync --from-openapi openapi.json --name my-api --out rig/packs/my-api.jsonc",
+			"rig guide packs",
+		)
+	}
+	switch args[0] {
+	case "sync", "generate":
+		return cmdPackSync(args[1:])
+	default:
+		return printCLIError(
+			os.Stderr,
+			fmt.Sprintf("unknown pack subcommand %q", args[0]),
+			"use `rig pack sync` (or `rig pack generate`)",
+			"rig guide packs",
+		)
+	}
+}
+
+func cmdPackSync(args []string) int {
+	fs := flag.NewFlagSet("pack sync", flag.ContinueOnError)
+	fromOpenAPI := fs.String("from-openapi", "", "path to local OpenAPI 3.0/3.1 JSON spec")
+	name := fs.String("name", "", "generated pack name (lowercase slug)")
+	out := fs.String("out", "", "output .jsonc pack file path")
+	basePath := fs.String("base-path", "", "optional pack base_path prefix to strip from route paths")
+	asJSON := fs.Bool("json", false, "output structured JSON summary")
+	full := fs.Bool("full", false, "disable head+tail stdout bounding")
+	if err := fs.Parse(args); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig pack sync --from-openapi <spec.json> --name <pack-name> --out <path.jsonc>")
+	}
+	if strings.TrimSpace(*fromOpenAPI) == "" || strings.TrimSpace(*name) == "" || strings.TrimSpace(*out) == "" {
+		return printCLIError(
+			os.Stderr,
+			"missing required flags: --from-openapi, --name, and --out are all required",
+			"example: rig pack sync --from-openapi openapi.json --name my-api --out rig/packs/my-api.jsonc",
+			"rig guide packs",
+		)
+	}
+
+	res, err := probe.SyncPackFromOpenAPI(*fromOpenAPI, *name, *out, *basePath)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "check the OpenAPI JSON path, pack name slug, and output path", "rig guide packs")
+	}
+
+	if *asJSON {
+		_ = printJSON(os.Stdout, res, *full)
+		return 0
+	}
+
+	msg := fmt.Sprintf("SYNCED  pack=%s routes=%d sha256=%s out=%s", res.PackName, res.Routes, res.SHA256, res.OutPath)
+	printText(os.Stdout, msg, *full, "rig validate", "rig probe --spec")
 	return 0
 }

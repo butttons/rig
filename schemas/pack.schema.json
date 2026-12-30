@@ -10,6 +10,15 @@
     "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
     "description": { "type": "string" },
     "base_path": { "type": "string" },
+    "spec": {
+      "type": "object",
+      "required": ["source"],
+      "additionalProperties": false,
+      "properties": {
+        "source": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+      }
+    },
     "tables": {
       "type": "array",
       "items": {
@@ -79,6 +88,7 @@
             "items": { "type": "string" }
           },
           "record_ledger": { "type": "boolean" },
+          "request_schema": { "type": "object" },
           "response_schema": { "type": "object" },
           "probe": {
             "type": "object",

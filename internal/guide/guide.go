@@ -17,7 +17,8 @@ Core Laws:
 Quick Start:
   rig doctor                                        # <1s local environment & config check
   rig validate                                      # validate rig.jsonc, packs, and flows
-  rig probe [--offline | --live] [--json]           # detect simulator pack / live API drift
+  rig probe [--offline | --spec | --live] [--json]  # detect simulator pack, OpenAPI spec, or live API drift
+  rig pack sync --from-openapi <spec.json> --name <pack> --out <path.jsonc> # generate pack from OpenAPI 3.0/3.1
   rig sim probe meta-graph GET /v25.0/me/accounts   # <1s in-process pack probe
   rig sim --listen 127.0.0.1:18080                  # start stateful HTTP/SSE/webhook simulator
   rig up                                            # start simulator + optional pg-proxy
@@ -46,21 +47,39 @@ Built-in embedded packs (available offline, overridable via ./rig/packs/*.jsonc)
   4. faults   Named stateful/transient fault recipes (once / count / persistent)
   5. schema   Run 'rig schema pack' for the full JSON Schema
 
+OpenAPI Spec Contract & Strict Request Validation:
+  - "spec": { "source": "openapi.json", "sha256": "<optional-64-hex>" }
+  - Route "request_schema": strictly validated in rig sim (returns 422 rig_request_schema_violation on mismatch)
+  - Route "response_schema": validated during rig probe --offline / --spec / --live
+
+Generate a pack from OpenAPI 3.0 / 3.1 JSON (zero drift):
+  rig pack sync --from-openapi openapi.json --name my-api --out rig/packs/my-api.jsonc
+  (alias: rig pack generate)
+
 Next:
   rig sim probe stripe GET /v1/customers
   rig sim probe meta-graph GET /v25.0/me/accounts
+  rig probe --spec
   rig schema pack`,
 
 	"probe": `# rig probe — Deterministic Simulator Drift Detection
 
 Usage:
-  rig probe [--config rig.jsonc] [--offline | --live] [--json] [--full]
+  rig probe [--config rig.jsonc] [--offline | --spec | --live] [--json] [--full]
 
 Modes:
   --offline (default)  Zero-network structural validation of all configured packs:
                        JSONC/schema checks, duplicate route detection, response/fault
                        JSON serializability, in-memory SQLite DDL/seed compilation,
-                       and optional route response_schema validation.
+                       route response_schema validation, and automatic OpenAPI spec
+                       verification for packs with a local spec.source.
+  --spec               Offline OpenAPI 3.0 / 3.1 contract verification for packs
+                       declaring spec.source: verifies optional spec.sha256, matches
+                       all routes (:param/{param}), validates simulated responses for
+                       GET/POST/PUT/PATCH/DELETE against 2xx application/json schemas,
+                       and checks request_schema compatibility.
+                       Drift kinds: spec_hash_mismatch, missing_in_spec, missing_key,
+                       type_mismatch, schema_violation.
   --live               Executes configured read-only GET probes (from rig.jsonc
                        probes[] or pack route probe blocks) against live upstream
                        endpoints and compares HTTP status class, Content-Type, and

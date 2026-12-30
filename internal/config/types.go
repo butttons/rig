@@ -99,12 +99,19 @@ type ActorConfig struct {
 	Vars    map[string]string `json:"vars,omitempty"`
 }
 
+// PackSpec declares an OpenAPI contract associated with a simulator pack.
+type PackSpec struct {
+	Source string `json:"source"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
 // Pack represents a declarative *.jsonc simulator pack.
 type Pack struct {
 	Schema      string                `json:"$schema,omitempty"`
 	Name        string                `json:"name"`
 	Description string                `json:"description,omitempty"`
 	BasePath    string                `json:"base_path,omitempty"`
+	Spec        *PackSpec             `json:"spec,omitempty"`
 	Tables      []TableSpec           `json:"tables,omitempty"`
 	Routes      []RouteSpec           `json:"routes"`
 	Signers     map[string]SignerSpec `json:"signers,omitempty"`
@@ -146,6 +153,7 @@ type RouteSpec struct {
 	Events         []SSEEventSpec    `json:"events,omitempty"`
 	RequiredFields []string          `json:"required_fields,omitempty"`
 	RecordLedger   *bool             `json:"record_ledger,omitempty"`
+	RequestSchema  map[string]any    `json:"request_schema,omitempty"`
 	ResponseSchema map[string]any    `json:"response_schema,omitempty"`
 	Probe          *ProbeSpec        `json:"probe,omitempty"`
 }
