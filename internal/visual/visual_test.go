@@ -340,3 +340,39 @@ func TestFilmstripSuiteOnlyWithoutPerFlowClips(t *testing.T) {
 		t.Fatalf("expected chapter metadata with empty paths in report.json, got %+v", loaded.Videos)
 	}
 }
+
+func TestStoreActorIsolatedActualAndDiffPaths(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "baselines")
+	outDir := filepath.Join(tmp, "out")
+	store := NewStore(baseDir, outDir)
+
+	white := makeSolidPNG(t, 8, 8, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	black := makeSolidPNG(t, 8, 8, color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+	red := makeSolidPNG(t, 8, 8, color.NRGBA{R: 255, G: 0, B: 0, A: 255})
+
+	if err := os.MkdirAll(filepath.Join(baseDir, "home"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "home", "hero.png"), white, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	frAdmin, err := store.Record("home", "hero", "admin", black, nil, DiffOptions{})
+	if err != nil || frAdmin.Status != "changed" {
+		t.Fatalf("admin record failed: %+v err=%v", frAdmin, err)
+	}
+	frGuest, err := store.Record("home", "hero", "guest", red, nil, DiffOptions{})
+	if err != nil || frGuest.Status != "changed" {
+		t.Fatalf("guest record failed: %+v err=%v", frGuest, err)
+	}
+	if frAdmin.ActualPath == frGuest.ActualPath {
+		t.Fatalf("expected distinct actual paths for admin and guest, both got %s", frAdmin.ActualPath)
+	}
+	if frAdmin.DiffPath == frGuest.DiffPath {
+		t.Fatalf("expected distinct diff paths for admin and guest, both got %s", frAdmin.DiffPath)
+	}
+	if frAdmin.BaselinePath != frGuest.BaselinePath {
+		t.Fatalf("expected shared baseline lookup, got %s vs %s", frAdmin.BaselinePath, frGuest.BaselinePath)
+	}
+}

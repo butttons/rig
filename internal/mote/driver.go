@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -484,9 +485,23 @@ func (d *Driver) ensureSession(ctx context.Context) (string, error) {
 	}
 	d.mu.Unlock()
 
+	device := strings.TrimSpace(d.opts.Device)
+	if strings.EqualFold(d.opts.Platform, "ios") && (device == "" || strings.EqualFold(device, "booted")) {
+		if resolved, err := listBootedIOSDevice(ctx); err == nil && resolved != "" {
+			device = resolved
+		} else if strings.EqualFold(device, "booted") {
+			if err != nil {
+				return "", fmt.Errorf("mote lease: resolve booted iOS simulator: %w", err)
+			}
+			return "", fmt.Errorf("mote lease: no booted iOS simulator found")
+		} else {
+			device = ""
+		}
+	}
+
 	args := []string{"lease", "--platform", d.opts.Platform}
-	if d.opts.Device != "" {
-		args = append(args, "--device", d.opts.Device)
+	if device != "" {
+		args = append(args, "--device", device)
 	}
 	if d.opts.Runtime != "" {
 		args = append(args, "--runtime", d.opts.Runtime)
@@ -676,6 +691,55 @@ func snapshotContains(sd snapshotData, selector string) bool {
 		return true
 	}
 	return false
+}
+
+// listBootedIOSDevice deterministically selects the first booted iOS simulator UDID.
+// Overridden in tests.
+var listBootedIOSDevice = defaultListBootedIOSDevice
+
+func defaultListBootedIOSDevice(ctx context.Context) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "xcrun", "simctl", "list", "devices", "booted", "-j").Output()
+	if err != nil {
+		return "", err
+	}
+	var payload struct {
+		Devices map[string][]struct {
+			UDID  string `json:"udid"`
+			Name  string `json:"name"`
+			State string `json:"state"`
+		} `json:"devices"`
+	}
+	if err := json.Unmarshal(out, &payload); err != nil {
+		return "", err
+	}
+	type bootedEntry struct {
+		runtime string
+		name    string
+		udid    string
+	}
+	var booted []bootedEntry
+	for rt, list := range payload.Devices {
+		for _, dev := range list {
+			if strings.EqualFold(dev.State, "Booted") && strings.TrimSpace(dev.UDID) != "" {
+				booted = append(booted, bootedEntry{runtime: rt, name: dev.Name, udid: dev.UDID})
+			}
+		}
+	}
+	if len(booted) == 0 {
+		return "", nil
+	}
+	sort.Slice(booted, func(i, j int) bool {
+		if booted[i].runtime != booted[j].runtime {
+			return booted[i].runtime < booted[j].runtime
+		}
+		if booted[i].name != booted[j].name {
+			return booted[i].name < booted[j].name
+		}
+		return booted[i].udid < booted[j].udid
+	})
+	return booted[0].udid, nil
 }
 
 func truncate(s string, max int) string {

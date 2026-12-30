@@ -16,20 +16,27 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
-const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const (
+	wsGUID                = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxWSMessageBytes     = 32 << 20 // 32 MiB hard cap per frame and assembled message
+	defaultWSWriteTimeout = 15 * time.Second
+)
 
 // wsConn is a minimal, zero-dependency RFC 6455 WebSocket client tailored for
 // local Chrome DevTools Protocol (ws:// loopback, masked text frames, ping/pong,
 // fragmented frame reassembly, and 64-bit extended lengths for PNG screenshots).
 type wsConn struct {
-	conn     net.Conn
-	br       *bufio.Reader
-	wmu      sync.Mutex
-	maskSeed uint64
-	writeBuf []byte
-	closed   bool
+	conn      net.Conn
+	br        *bufio.Reader
+	wmu       sync.Mutex
+	maskSeed  uint64
+	writeBuf  []byte
+	closeOnce sync.Once
+	closed    atomic.Bool
 }
 
 func dialWS(ctx context.Context, rawURL string) (*wsConn, error) {
@@ -49,6 +56,9 @@ func dialWS(ctx context.Context, rawURL string) (*wsConn, error) {
 	conn, err := d.DialContext(ctx, "tcp", host)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", host, err)
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
 	}
 
 	keyBytes := make([]byte, 16)
@@ -89,6 +99,8 @@ func dialWS(ctx context.Context, rawURL string) (*wsConn, error) {
 		return nil, errors.New("websocket handshake: invalid Sec-WebSocket-Accept")
 	}
 
+	_ = conn.SetDeadline(time.Time{})
+
 	var seedBytes [8]byte
 	_, _ = rand.Read(seedBytes[:])
 	seed := binary.LittleEndian.Uint64(seedBytes[:])
@@ -111,15 +123,38 @@ func (c *wsConn) nextMask() [4]byte {
 }
 
 func (c *wsConn) WriteText(payload []byte) error {
-	return c.writeFrame(0x1, payload)
+	return c.writeFrame(context.Background(), 0x1, payload)
 }
 
-func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	if c.closed {
+func (c *wsConn) WriteTextContext(ctx context.Context, payload []byte) error {
+	return c.writeFrame(ctx, 0x1, payload)
+}
+
+func (c *wsConn) writeFrame(ctx context.Context, opcode byte, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.closed.Load() {
 		return net.ErrClosed
 	}
+
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+
+	deadline := time.Now().Add(defaultWSWriteTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = c.conn.SetWriteDeadline(deadline)
+	defer func() {
+		_ = c.conn.SetWriteDeadline(time.Time{})
+	}()
 
 	n := len(payload)
 	hdrLen := 6
@@ -197,6 +232,10 @@ func (c *wsConn) ReadMessage() ([]byte, error) {
 			}
 		}
 
+		if length > maxWSMessageBytes {
+			return nil, fmt.Errorf("websocket frame too large: %d bytes (max %d)", length, maxWSMessageBytes)
+		}
+
 		payload := make([]byte, length)
 		if length > 0 {
 			if _, err := io.ReadFull(c.br, payload); err != nil {
@@ -211,14 +250,17 @@ func (c *wsConn) ReadMessage() ([]byte, error) {
 
 		switch opcode {
 		case 0x8: // Close
-			_ = c.writeFrame(0x8, nil)
+			_ = c.writeFrame(context.Background(), 0x8, nil)
 			return nil, io.EOF
 		case 0x9: // Ping
-			_ = c.writeFrame(0xA, payload)
+			_ = c.writeFrame(context.Background(), 0xA, payload)
 			continue
 		case 0xA: // Pong
 			continue
 		case 0x0: // Continuation
+			if uint64(msgBuf.Len())+length > maxWSMessageBytes {
+				return nil, fmt.Errorf("websocket message too large: exceeds %d bytes", maxWSMessageBytes)
+			}
 			msgBuf.Write(payload)
 			if fin {
 				return msgBuf.Bytes(), nil
@@ -226,6 +268,9 @@ func (c *wsConn) ReadMessage() ([]byte, error) {
 		case 0x1, 0x2: // Text / Binary
 			if fin && !msgStarted {
 				return payload, nil
+			}
+			if uint64(msgBuf.Len())+length > maxWSMessageBytes {
+				return nil, fmt.Errorf("websocket message too large: exceeds %d bytes", maxWSMessageBytes)
 			}
 			msgStarted = true
 			msgBuf.Write(payload)
@@ -237,12 +282,10 @@ func (c *wsConn) ReadMessage() ([]byte, error) {
 }
 
 func (c *wsConn) Close() error {
-	c.wmu.Lock()
-	if c.closed {
-		c.wmu.Unlock()
-		return nil
-	}
-	c.closed = true
-	c.wmu.Unlock()
-	return c.conn.Close()
+	var err error
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		err = c.conn.Close()
+	})
+	return err
 }

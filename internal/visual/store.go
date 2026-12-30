@@ -92,14 +92,18 @@ func NewStore(baselinesDir, outDir string) *Store {
 	}
 }
 
-// Record saves actualPNG to .rig/out/actual/<flow>/<state>.png, compares against
+// Record saves actualPNG to .rig/out/actual/<flow>/<state>[--<actor>].png, compares against
 // rig/baselines/<flow>/<state>.png when present, and records the FrameResult.
 func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants []driver.InvariantFailure, opts DiffOptions) (FrameResult, error) {
 	safeFlow := sanitizeSegment(flow)
 	safeState := sanitizeSegment(state)
-	rel := filepath.Join(safeFlow, safeState+".png")
+	baseRel := filepath.Join(safeFlow, safeState+".png")
+	outRel := baseRel
+	if strings.TrimSpace(actor) != "" {
+		outRel = filepath.Join(safeFlow, safeState+"--"+sanitizeSegment(actor)+".png")
+	}
 
-	actualPath := filepath.Join(s.OutDir, "actual", rel)
+	actualPath := filepath.Join(s.OutDir, "actual", outRel)
 	if err := os.MkdirAll(filepath.Dir(actualPath), 0o755); err != nil {
 		return FrameResult{}, err
 	}
@@ -107,7 +111,7 @@ func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants [
 		return FrameResult{}, err
 	}
 
-	baselinePath := filepath.Join(s.BaselinesDir, rel)
+	baselinePath := filepath.Join(s.BaselinesDir, baseRel)
 	fr := FrameResult{
 		Flow:         flow,
 		State:        state,
@@ -140,7 +144,7 @@ func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants [
 				fr.Status = "match"
 			} else {
 				fr.Status = "changed"
-				diffPath := filepath.Join(s.OutDir, "diff", rel)
+				diffPath := filepath.Join(s.OutDir, "diff", outRel)
 				if err := os.MkdirAll(filepath.Dir(diffPath), 0o755); err != nil {
 					return fr, err
 				}

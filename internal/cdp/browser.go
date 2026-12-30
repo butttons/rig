@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+const defaultRPCTimeout = 30 * time.Second
 
 // Options configures launching a headless Chromium browser instance.
 type Options struct {
@@ -115,6 +118,7 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 	args = append(args, opts.ExtraArgs...)
 
 	cmd := exec.Command(bin, args...)
+	setProcessGroup(cmd)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = os.RemoveAll(userDataDir)
@@ -134,10 +138,12 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 	go func() {
 		sc := bufio.NewScanner(stderr)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		sentURL := false
 		for sc.Scan() {
 			line := sc.Text()
 			if idx := strings.Index(line, "DevTools listening on "); idx >= 0 {
 				wsURL := strings.TrimSpace(line[idx+len("DevTools listening on "):])
+				sentURL = true
 				select {
 				case wsURLCh <- wsURL:
 				default:
@@ -149,6 +155,11 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 			case errCh <- err:
 			default:
 			}
+		} else if !sentURL {
+			select {
+			case errCh <- io.EOF:
+			default:
+			}
 		}
 	}()
 
@@ -158,18 +169,15 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 	select {
 	case wsURL = <-wsURLCh:
 	case err := <-errCh:
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		killProcessGroup(cmd)
 		_ = os.RemoveAll(userDataDir)
 		return nil, fmt.Errorf("chrome failed before DevTools ready: %w", err)
 	case <-timer.C:
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		killProcessGroup(cmd)
 		_ = os.RemoveAll(userDataDir)
 		return nil, fmt.Errorf("timed out waiting for Chrome DevTools after %s", timeout)
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		killProcessGroup(cmd)
 		_ = os.RemoveAll(userDataDir)
 		return nil, ctx.Err()
 	}
@@ -178,8 +186,7 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 	defer cancel()
 	ws, err := dialWS(dialCtx, wsURL)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		killProcessGroup(cmd)
 		_ = os.RemoveAll(userDataDir)
 		return nil, err
 	}
@@ -248,6 +255,15 @@ func (b *Browser) failAllPending(err error) {
 }
 
 func (b *Browser) send(ctx context.Context, sessionID, method string, params any, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+	}
+
 	id := b.nextID.Add(1)
 	ch := make(chan rpcEnvelope, 1)
 
@@ -272,7 +288,7 @@ func (b *Browser) send(ctx context.Context, sessionID, method string, params any
 		b.mu.Unlock()
 		return err
 	}
-	if err := b.ws.WriteText(data); err != nil {
+	if err := b.ws.WriteTextContext(ctx, data); err != nil {
 		b.mu.Lock()
 		delete(b.pending, id)
 		b.mu.Unlock()
@@ -335,9 +351,11 @@ func (b *Browser) NewPage(ctx context.Context) (*Page, error) {
 		"url":              "about:blank",
 		"browserContextId": bcRes.BrowserContextID,
 	}, &tRes); err != nil {
-		_ = b.send(context.Background(), "", "Target.disposeBrowserContext", map[string]any{
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = b.send(cleanupCtx, "", "Target.disposeBrowserContext", map[string]any{
 			"browserContextId": bcRes.BrowserContextID,
 		}, nil)
+		cleanupCancel()
 		release()
 		return nil, fmt.Errorf("createTarget: %w", err)
 	}
@@ -349,9 +367,11 @@ func (b *Browser) NewPage(ctx context.Context) (*Page, error) {
 		"targetId": tRes.TargetID,
 		"flatten":  true,
 	}, &aRes); err != nil {
-		_ = b.send(context.Background(), "", "Target.disposeBrowserContext", map[string]any{
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = b.send(cleanupCtx, "", "Target.disposeBrowserContext", map[string]any{
 			"browserContextId": bcRes.BrowserContextID,
 		}, nil)
+		cleanupCancel()
 		release()
 		return nil, fmt.Errorf("attachToTarget: %w", err)
 	}
@@ -399,10 +419,7 @@ func (b *Browser) Close() error {
 	b.mu.Unlock()
 
 	_ = b.ws.Close()
-	if b.cmd != nil && b.cmd.Process != nil {
-		_ = b.cmd.Process.Kill()
-		_, _ = b.cmd.Process.Wait()
-	}
+	killProcessGroup(b.cmd)
 	if b.userDataDir != "" {
 		_ = os.RemoveAll(b.userDataDir)
 	}

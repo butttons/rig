@@ -27,7 +27,27 @@ var (
 	_ driver.BrowserDriver = (*Page)(nil)
 )
 
-const maxRecentResponses = 500
+const (
+	maxRecentResponses  = 500
+	maxPageEventEntries = 2000
+
+	freezeAnimationsJS = `(() => {
+		const id = "__rig_freeze";
+		if (document.getElementById(id)) return true;
+		const style = document.createElement("style");
+		style.id = id;
+		style.textContent = "*,*::before,*::after{animation-duration:0s!important;transition-duration:0s!important;}";
+		(document.head || document.documentElement).appendChild(style);
+		return true;
+	})()`
+)
+
+func appendBounded(dst []string, val string) []string {
+	if len(dst) >= maxPageEventEntries {
+		return dst
+	}
+	return append(dst, val)
+}
 
 type netRequest struct {
 	Method string
@@ -144,7 +164,7 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 				msg = "uncaught exception"
 			}
 			p.mu.Lock()
-			p.consoleErrors = append(p.consoleErrors, msg)
+			p.consoleErrors = appendBounded(p.consoleErrors, msg)
 			p.mu.Unlock()
 		}
 
@@ -170,7 +190,7 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 				msg = "console.error"
 			}
 			p.mu.Lock()
-			p.consoleErrors = append(p.consoleErrors, msg)
+			p.consoleErrors = appendBounded(p.consoleErrors, msg)
 			p.mu.Unlock()
 		}
 
@@ -188,6 +208,12 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 				if p.requests == nil {
 					p.requests = make(map[string]netRequest)
 				}
+				if _, exists := p.requests[ev.RequestID]; !exists && len(p.requests) >= maxPageEventEntries {
+					for k := range p.requests {
+						delete(p.requests, k)
+						break
+					}
+				}
 				p.requests[ev.RequestID] = netRequest{
 					Method: ev.Request.Method,
 					URL:    ev.Request.URL,
@@ -195,7 +221,7 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 			}
 			allow := p.allowExternal
 			if !allow && !IsLoopbackURL(ev.Request.URL) {
-				p.externalReqs = append(p.externalReqs, ev.Request.URL)
+				p.externalReqs = appendBounded(p.externalReqs, ev.Request.URL)
 			}
 			p.mu.Unlock()
 		}
@@ -210,18 +236,23 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 		if json.Unmarshal(params, &ev) == nil {
 			errText := strings.TrimSpace(ev.ErrorText)
 			if errText == "" {
-				errText = "network error"
+				if ev.Canceled {
+					errText = "canceled"
+				} else {
+					errText = "network error"
+				}
 			}
 			p.mu.Lock()
 			req := p.requests[ev.RequestID]
+			delete(p.requests, ev.RequestID)
 			if inf, ok := p.inFlight[ev.RequestID]; ok {
 				delete(p.inFlight, ev.RequestID)
 				inf.Finished = true
-				inf.Failed = !ev.Canceled
+				inf.Failed = true
 				inf.ErrorText = errText
 				p.appendResponseLocked(*inf)
 				p.broadcastRespLocked()
-			} else if !ev.Canceled && req.URL != "" {
+			} else if req.URL != "" {
 				p.respSeq++
 				p.appendResponseLocked(netResponse{
 					Seq:       p.respSeq,
@@ -244,7 +275,7 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 				default:
 					msg = fmt.Sprintf("request %s failed (%s)", ev.RequestID, errText)
 				}
-				p.networkErrors = append(p.networkErrors, msg)
+				p.networkErrors = appendBounded(p.networkErrors, msg)
 			}
 			p.mu.Unlock()
 		}
@@ -255,6 +286,7 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 		}
 		if json.Unmarshal(params, &ev) == nil && ev.RequestID != "" {
 			p.mu.Lock()
+			delete(p.requests, ev.RequestID)
 			if inf, ok := p.inFlight[ev.RequestID]; ok {
 				delete(p.inFlight, ev.RequestID)
 				inf.Finished = true
@@ -279,7 +311,7 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 				p.lastStatus = ev.Response.Status
 			}
 			if ev.Response.Status >= http.StatusInternalServerError {
-				p.serverErrors = append(p.serverErrors, fmt.Sprintf("%d %s", ev.Response.Status, ev.Response.URL))
+				p.serverErrors = appendBounded(p.serverErrors, fmt.Sprintf("%d %s", ev.Response.Status, ev.Response.URL))
 			}
 			if ev.Response.URL != "" {
 				req := p.requests[ev.RequestID]
@@ -580,6 +612,12 @@ func (p *Page) Visit(ctx context.Context, rawURL string, opts driver.VisitOption
 			return nil, ctx.Err()
 		}
 		waitTimer.Stop()
+	}
+
+	if opts.FreezeAnimations {
+		if err := p.freezeAnimations(ctx); err != nil {
+			return nil, fmt.Errorf("freeze animations: %w", err)
+		}
 	}
 
 	// Flush one animation frame + microtasks and evaluate title + DOM invariants in a single RPC.
@@ -883,8 +921,17 @@ func checkBlankScreen(bodyTextLen, visibleMediaCount int, bodyHeight float64, em
 	return fmt.Sprintf("page rendered empty (%s)", strings.Join(reasons, ", "))
 }
 
+func (p *Page) freezeAnimations(ctx context.Context) error {
+	return p.evalJSON(ctx, freezeAnimationsJS, nil)
+}
+
 // Screenshot captures a PNG screenshot of the current page.
 func (p *Page) Screenshot(ctx context.Context, opts driver.ScreenshotOptions) ([]byte, error) {
+	if opts.FreezeAnimations {
+		if err := p.freezeAnimations(ctx); err != nil {
+			return nil, fmt.Errorf("freeze animations: %w", err)
+		}
+	}
 	params := map[string]any{
 		"format": "png",
 	}
@@ -1297,11 +1344,27 @@ func (p *Page) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
 	var lastReason string
 	polls := 0
 	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			target := opts.Selector
+			if target != "" && opts.Text != "" {
+				target = fmt.Sprintf("selector=%q text=%q", opts.Selector, opts.Text)
+			} else if target != "" {
+				target = fmt.Sprintf("selector=%q", opts.Selector)
+			} else {
+				target = fmt.Sprintf("text=%q", opts.Text)
+			}
+			return fmt.Errorf("wait_for timed out after %s waiting for %s to be %s (%s)", timeout, target, state, lastReason)
+		}
+
 		var res struct {
 			Done   bool   `json:"done"`
 			Reason string `json:"reason"`
 		}
-		if err := p.evalJSON(ctx, expr, &res); err != nil {
+		evalCtx, cancel := context.WithTimeout(ctx, rem)
+		err := p.evalJSON(evalCtx, expr, &res)
+		cancel()
+		if err != nil {
 			lastReason = err.Error()
 		} else if res.Done {
 			return nil

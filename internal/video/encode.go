@@ -2,6 +2,7 @@ package video
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/draw"
@@ -30,6 +31,9 @@ const (
 
 	minGIFDelayCS = 8  // 80ms
 	maxGIFDelayCS = 80 // 800ms
+
+	ffmpegEncodeTimeout = 60 * time.Second
+	ffmpegProbeTimeout  = 5 * time.Second
 )
 
 // Frame holds a single raw JPEG screencast frame and its capture timestamp.
@@ -105,7 +109,9 @@ func hasVideoToolbox(ffmpegBin string) bool {
 		return false
 	}
 	vtOnce.Do(func() {
-		out, err := exec.Command(ffmpegBin, "-hide_banner", "-encoders").Output()
+		ctx, cancel := context.WithTimeout(context.Background(), ffmpegProbeTimeout)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, ffmpegBin, "-hide_banner", "-encoders").Output()
 		if err != nil {
 			return
 		}
@@ -155,7 +161,10 @@ func runFFmpegPipe(ffmpegBin string, fps int, vf string, outPath string, writeFr
 		args = append(args, videoCodecArgs(useVT)...)
 		args = append(args, "-y", outPath)
 
-		cmd := exec.Command(ffmpegBin, args...)
+		ctx, cancel := context.WithTimeout(context.Background(), ffmpegEncodeTimeout)
+		defer cancel()
+
+		cmd := exec.CommandContext(ctx, ffmpegBin, args...)
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return fmt.Errorf("%s: stdin pipe: %w", opName, err)
@@ -164,16 +173,36 @@ func runFFmpegPipe(ffmpegBin string, fps int, vf string, outPath string, writeFr
 		cmd.Stderr = &stderr
 
 		if err := cmd.Start(); err != nil {
+			_ = stdin.Close()
 			return fmt.Errorf("%s: start ffmpeg: %w", opName, err)
 		}
+
+		stdinClosed := false
+		waited := false
+		defer func() {
+			if !stdinClosed {
+				_ = stdin.Close()
+			}
+			if !waited {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				_ = cmd.Wait()
+			}
+		}()
 
 		writeErr := writeFrames(func(b []byte) error {
 			_, err := stdin.Write(b)
 			return err
 		})
+		stdinClosed = true
 		_ = stdin.Close()
 
+		waited = true
 		if err := cmd.Wait(); err != nil {
+			if ctx.Err() == context.DeadlineExceeded {
+				return fmt.Errorf("%s: ffmpeg timed out after %s", opName, ffmpegEncodeTimeout)
+			}
 			msg := strings.TrimSpace(stderr.String())
 			if msg != "" {
 				return fmt.Errorf("%s: ffmpeg failed: %s", opName, msg)

@@ -24,12 +24,14 @@ type VisitOptions struct {
 	ColorScheme      string    `json:"color_scheme,omitempty"` // "light" or "dark"
 	AllowExternal    bool      `json:"allow_external,omitempty"`
 	IgnoreInvariants []string  `json:"ignore_invariants,omitempty"`
+	FreezeAnimations bool      `json:"freeze_animations,omitempty"`
 }
 
 // ScreenshotOptions configures screenshot capture.
 type ScreenshotOptions struct {
-	FullPage bool  `json:"full_page,omitempty"`
-	Clip     *Rect `json:"clip,omitempty"`
+	FullPage         bool  `json:"full_page,omitempty"`
+	Clip             *Rect `json:"clip,omitempty"`
+	FreezeAnimations bool  `json:"freeze_animations,omitempty"`
 }
 
 // InvariantFailure represents a single layout or runtime invariant violation.
