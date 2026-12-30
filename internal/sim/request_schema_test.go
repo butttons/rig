@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -109,6 +110,18 @@ func TestStrictRequestSchemaEnforcement(t *testing.T) {
 		}
 		if code != http.StatusUnprocessableEntity {
 			t.Fatalf("expected 422, got %d (%s)", code, string(respBody))
+		}
+	})
+
+	// 5. Oversized request body (>10 MiB) returns 413 Request Entity Too Large.
+	t.Run("oversized_body_413", func(t *testing.T) {
+		huge := bytes.Repeat([]byte("a"), maxSimBodyBytes+1)
+		code, _, respBody, err := eng.Probe("orders", http.MethodPost, "/v1/orders", huge, nil)
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413, got %d (%s)", code, string(respBody))
 		}
 	})
 }

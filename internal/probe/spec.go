@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,8 @@ import (
 	"github.com/butttons/rig/internal/sim"
 	"github.com/butttons/rig/packs"
 )
+
+const maxSpecBytes = 16 << 20 // 16 MiB safety cap
 
 var specMethodOrder = []string{"GET", "POST", "PUT", "PATCH", "DELETE"}
 
@@ -106,7 +109,7 @@ func checkPackSpec(lp packs.LoadedPack, baseDir string, secrets map[string]strin
 		}}
 	}
 
-	raw, err := os.ReadFile(specPath)
+	raw, err := readBoundedRegularFile(specPath)
 	if err != nil {
 		return []DriftFinding{{
 			Kind:    "request_error",
@@ -166,7 +169,7 @@ func checkPackSpec(lp packs.LoadedPack, baseDir string, secrets map[string]strin
 	for i, r := range p.Routes {
 		method := strings.ToUpper(strings.TrimSpace(r.Method))
 		fullPath := fullRoutePath(p, r.Path)
-		opObj, matched := matchOpenAPIOperation(pathsObj, method, fullPath, r.Path, p.BasePath)
+		opObj, matched := matchOpenAPIOperation(pathsObj, method, fullPath)
 		if !matched {
 			findings = append(findings, DriftFinding{
 				Kind:    "missing_in_spec",
@@ -177,7 +180,14 @@ func checkPackSpec(lp packs.LoadedPack, baseDir string, secrets map[string]strin
 		}
 
 		// Extract resolved OpenAPI requestBody JSON schema (if any).
-		specReqSchema := extractRequestSchema(doc, opObj)
+		specReqSchema, reqRefErr := extractRequestSchema(doc, opObj)
+		if reqRefErr != nil {
+			findings = append(findings, DriftFinding{
+				Kind:    "schema_violation",
+				Path:    fmt.Sprintf("%s %s requestBody", method, fullPath),
+				Message: reqRefErr.Error(),
+			})
+		}
 
 		// Compare pack request_schema compatibility against OpenAPI requestBody schema.
 		if len(specReqSchema) > 0 && len(r.RequestSchema) > 0 {
@@ -187,12 +197,6 @@ func checkPackSpec(lp packs.LoadedPack, baseDir string, secrets map[string]strin
 
 		// Skip SSE routes for JSON response body validation.
 		if r.Op == "sse" {
-			continue
-		}
-
-		// Extract resolved OpenAPI 2xx application/json response schema (if any).
-		_, specRespSchema := extractFirst2xxResponse(doc, opObj)
-		if len(specRespSchema) == 0 {
 			continue
 		}
 
@@ -226,10 +230,12 @@ func checkPackSpec(lp packs.LoadedPack, baseDir string, secrets map[string]strin
 			})
 			continue
 		}
-		if status == http.StatusNotFound && strings.Contains(r.Path, ":") {
+		// Only skip 404 on parameterized DB-backed routes with no matching seed row.
+		if status == http.StatusNotFound && strings.Contains(r.Path, ":") &&
+			(r.Op == "select" || r.Op == "update" || r.Op == "delete") {
 			continue
 		}
-		if status >= 400 {
+		if status < 200 || status >= 300 {
 			findings = append(findings, DriftFinding{
 				Kind:     "status_class_mismatch",
 				Path:     fmt.Sprintf("%s %s", method, fullPath),
@@ -237,6 +243,20 @@ func checkPackSpec(lp packs.LoadedPack, baseDir string, secrets map[string]strin
 				Actual:   statusClass(status),
 				Message:  fmt.Sprintf("%s %s returned HTTP %d during spec probe", method, fullPath, status),
 			})
+			continue
+		}
+
+		// Select the OpenAPI response schema matching the actual returned status code.
+		specRespSchema, respRefErr := extractResponseSchemaForStatus(doc, opObj, status)
+		if respRefErr != nil {
+			findings = append(findings, DriftFinding{
+				Kind:    "schema_violation",
+				Path:    fmt.Sprintf("%s %s responses.%d", method, fullPath, status),
+				Message: respRefErr.Error(),
+			})
+			continue
+		}
+		if len(specRespSchema) == 0 {
 			continue
 		}
 
@@ -325,55 +345,102 @@ func compareRequestSchemas(prefix string, specSchema, packSchema map[string]any)
 	return findings
 }
 
+func readBoundedRegularFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to follow symlink %q", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("spec path %q is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxSpecBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSpecBytes {
+		return nil, fmt.Errorf("spec file %q exceeds maximum size of %d bytes", path, maxSpecBytes)
+	}
+	return data, nil
+}
+
 func resolveSpecPath(src, packSource, baseDir string) (string, error) {
 	if filepath.IsAbs(src) {
-		if _, err := os.Stat(src); err == nil {
-			return src, nil
-		}
-		return "", fmt.Errorf("OpenAPI spec file not found: %q", src)
+		return "", fmt.Errorf("spec.source %q must be a relative path within the pack or config directory", src)
 	}
 
-	var tried []string
+	var roots []string
 	if packSource != "" && !strings.HasPrefix(packSource, "embedded://") {
-		cand := filepath.Join(filepath.Dir(packSource), src)
-		tried = append(tried, cand)
-		if _, err := os.Stat(cand); err == nil {
-			return cand, nil
+		if absPackDir, err := filepath.Abs(filepath.Dir(packSource)); err == nil {
+			roots = append(roots, absPackDir)
 		}
 	}
 	if baseDir != "" {
-		cand := filepath.Join(baseDir, src)
+		if absBase, err := filepath.Abs(baseDir); err == nil {
+			roots = append(roots, absBase)
+		}
+	}
+
+	var tried []string
+	escaped := false
+	for _, root := range roots {
+		cand := filepath.Clean(filepath.Join(root, src))
 		tried = append(tried, cand)
-		if _, err := os.Stat(cand); err == nil {
+		// Allow candidate if it stays within ANY configured root (pack dir or config dir).
+		withinAny := false
+		for _, r := range roots {
+			if isWithinDir(r, cand) {
+				withinAny = true
+				break
+			}
+		}
+		if !withinAny {
+			escaped = true
+			continue
+		}
+		if _, err := os.Lstat(cand); err == nil {
 			return cand, nil
 		}
 	}
-	if _, err := os.Stat(src); err == nil {
-		return src, nil
+
+	if escaped {
+		return "", fmt.Errorf("spec.source %q escapes pack/config directory", src)
 	}
 	return "", fmt.Errorf("OpenAPI spec file %q not found (tried: %s)", src, strings.Join(tried, ", "))
 }
 
-func matchOpenAPIOperation(pathsObj map[string]any, method, fullPath, rawRoutePath, basePath string) (map[string]any, bool) {
-	mKey := strings.ToLower(method)
-	candidates := []string{fullPath}
-	if basePath != "" && rawRoutePath != fullPath {
-		candidates = append(candidates, rawRoutePath)
+func isWithinDir(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
 	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
 
-	for _, cand := range candidates {
-		normCand := normalizePathPattern(cand)
-		for specPath, itemRaw := range pathsObj {
-			if normalizePathPattern(specPath) != normCand {
-				continue
-			}
-			item, ok := itemRaw.(map[string]any)
-			if !ok {
-				continue
-			}
-			if op, ok := item[mKey].(map[string]any); ok {
-				return op, true
-			}
+func matchOpenAPIOperation(pathsObj map[string]any, method, fullPath string) (map[string]any, bool) {
+	mKey := strings.ToLower(method)
+	normCand := normalizePathPattern(fullPath)
+	for specPath, itemRaw := range pathsObj {
+		if normalizePathPattern(specPath) != normCand {
+			continue
+		}
+		item, ok := itemRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if op, ok := item[mKey].(map[string]any); ok {
+			return op, true
 		}
 	}
 	return nil, false
@@ -394,31 +461,60 @@ func normalizePathPattern(p string) string {
 	return strings.Join(parts, "/")
 }
 
-func extractRequestSchema(doc, op map[string]any) map[string]any {
+func extractRequestSchema(doc, op map[string]any) (map[string]any, error) {
 	rb, ok := op["requestBody"].(map[string]any)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	if ref, ok := rb["$ref"].(string); ok && ref != "" {
-		if resolved, ok := resolveRef(doc, ref); ok {
-			rb = resolved
+		resolved, err := resolveRef(doc, ref)
+		if err != nil {
+			return nil, err
 		}
+		rb = resolved
 	}
 	schema := extractJSONContentSchema(rb)
 	if len(schema) == 0 {
-		return nil
+		return nil, nil
 	}
 	return resolveSchema(doc, schema, map[string]bool{})
 }
 
-func extractFirst2xxResponse(doc, op map[string]any) (int, map[string]any) {
+func extractResponseSchemaForStatus(doc, op map[string]any, status int) (map[string]any, error) {
 	resps, ok := op["responses"].(map[string]any)
 	if !ok {
-		return http.StatusOK, nil
+		return nil, nil
+	}
+	keys := []string{strconv.Itoa(status), "2XX", "2xx", "default"}
+	for _, k := range keys {
+		respObj, ok := resps[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		if ref, ok := respObj["$ref"].(string); ok && ref != "" {
+			resolved, err := resolveRef(doc, ref)
+			if err != nil {
+				return nil, err
+			}
+			respObj = resolved
+		}
+		schema := extractJSONContentSchema(respObj)
+		if len(schema) == 0 {
+			return nil, nil
+		}
+		return resolveSchema(doc, schema, map[string]bool{})
+	}
+	return nil, nil
+}
+
+func extractFirst2xxResponse(doc, op map[string]any) (int, map[string]any, error) {
+	resps, ok := op["responses"].(map[string]any)
+	if !ok {
+		return http.StatusOK, nil, nil
 	}
 	var codes []string
 	for k := range resps {
-		if len(k) == 3 && k[0] == '2' {
+		if len(k) == 3 && k[0] == '2' && k[1] >= '0' && k[1] <= '9' && k[2] >= '0' && k[2] <= '9' {
 			codes = append(codes, k)
 		}
 	}
@@ -429,24 +525,30 @@ func extractFirst2xxResponse(doc, op map[string]any) (int, map[string]any) {
 			continue
 		}
 		if ref, ok := respObj["$ref"].(string); ok && ref != "" {
-			if resolved, ok := resolveRef(doc, ref); ok {
-				respObj = resolved
+			resolved, err := resolveRef(doc, ref)
+			if err != nil {
+				return 0, nil, err
 			}
+			respObj = resolved
 		}
 		statusCode := http.StatusOK
 		if n, err := strconv.Atoi(codeStr); err == nil {
 			statusCode = n
 		}
 		if schema := extractJSONContentSchema(respObj); len(schema) > 0 {
-			return statusCode, resolveSchema(doc, schema, map[string]bool{})
+			resolved, err := resolveSchema(doc, schema, map[string]bool{})
+			if err != nil {
+				return 0, nil, err
+			}
+			return statusCode, resolved, nil
 		}
 	}
 	if len(codes) > 0 {
 		if n, err := strconv.Atoi(codes[0]); err == nil {
-			return n, nil
+			return n, nil, nil
 		}
 	}
-	return http.StatusOK, nil
+	return http.StatusOK, nil, nil
 }
 
 func extractJSONContentSchema(container map[string]any) map[string]any {
@@ -472,9 +574,9 @@ func extractJSONContentSchema(container map[string]any) map[string]any {
 	return nil
 }
 
-func resolveRef(doc map[string]any, ref string) (map[string]any, bool) {
+func resolveRef(doc map[string]any, ref string) (map[string]any, error) {
 	if !strings.HasPrefix(ref, "#/") {
-		return nil, false
+		return nil, fmt.Errorf("external $ref %q is not supported offline", ref)
 	}
 	parts := strings.Split(strings.TrimPrefix(ref, "#/"), "/")
 	var cur any = doc
@@ -483,28 +585,31 @@ func resolveRef(doc map[string]any, ref string) (map[string]any, bool) {
 		seg = strings.ReplaceAll(seg, "~0", "~")
 		m, ok := cur.(map[string]any)
 		if !ok {
-			return nil, false
+			return nil, fmt.Errorf("unresolved $ref %q", ref)
 		}
 		cur, ok = m[seg]
 		if !ok {
-			return nil, false
+			return nil, fmt.Errorf("unresolved $ref %q", ref)
 		}
 	}
 	out, ok := cur.(map[string]any)
-	return out, ok
+	if !ok {
+		return nil, fmt.Errorf("$ref %q does not point to a JSON object", ref)
+	}
+	return out, nil
 }
 
-func resolveSchema(doc, raw map[string]any, visited map[string]bool) map[string]any {
+func resolveSchema(doc, raw map[string]any, visited map[string]bool) (map[string]any, error) {
 	if len(raw) == 0 {
-		return nil
+		return nil, nil
 	}
 	if ref, ok := raw["$ref"].(string); ok && ref != "" {
 		if visited[ref] {
-			return map[string]any{}
+			return map[string]any{}, nil
 		}
-		target, ok := resolveRef(doc, ref)
-		if !ok {
-			return map[string]any{}
+		target, err := resolveRef(doc, ref)
+		if err != nil {
+			return nil, err
 		}
 		next := make(map[string]bool, len(visited)+1)
 		for k, v := range visited {
@@ -522,7 +627,11 @@ func resolveSchema(doc, raw map[string]any, visited map[string]bool) map[string]
 				resolvedProps := make(map[string]any, len(pm))
 				for pk, pv := range pm {
 					if ps, ok := pv.(map[string]any); ok {
-						resolvedProps[pk] = resolveSchema(doc, ps, visited)
+						rs, err := resolveSchema(doc, ps, visited)
+						if err != nil {
+							return nil, err
+						}
+						resolvedProps[pk] = rs
 					} else {
 						resolvedProps[pk] = pv
 					}
@@ -531,7 +640,11 @@ func resolveSchema(doc, raw map[string]any, visited map[string]bool) map[string]
 			}
 		case "items":
 			if im, ok := v.(map[string]any); ok {
-				out[k] = resolveSchema(doc, im, visited)
+				rs, err := resolveSchema(doc, im, visited)
+				if err != nil {
+					return nil, err
+				}
+				out[k] = rs
 			} else {
 				out[k] = v
 			}
@@ -540,7 +653,11 @@ func resolveSchema(doc, raw map[string]any, visited map[string]bool) map[string]
 				resolvedArr := make([]any, 0, len(arr))
 				for _, elem := range arr {
 					if em, ok := elem.(map[string]any); ok {
-						resolvedArr = append(resolvedArr, resolveSchema(doc, em, visited))
+						rs, err := resolveSchema(doc, em, visited)
+						if err != nil {
+							return nil, err
+						}
+						resolvedArr = append(resolvedArr, rs)
 					}
 				}
 				out[k] = resolvedArr
@@ -549,7 +666,7 @@ func resolveSchema(doc, raw map[string]any, visited map[string]bool) map[string]
 			out[k] = v
 		}
 	}
-	return out
+	return out, nil
 }
 
 // SynthesizeExample produces a deterministic, minimal valid JSON value matching
@@ -573,7 +690,11 @@ func SynthesizeExample(schema map[string]any) any {
 		return enumVals[0]
 	}
 
+	// Merge parent properties/required with allOf/oneOf/anyOf branches.
+	hasComposition := false
+	var composed any
 	if allOf, ok := schema["allOf"].([]any); ok && len(allOf) > 0 {
+		hasComposition = true
 		merged := map[string]any{}
 		for _, sub := range allOf {
 			if sm, ok := sub.(map[string]any); ok {
@@ -584,19 +705,32 @@ func SynthesizeExample(schema map[string]any) any {
 				}
 			}
 		}
-		if len(merged) > 0 {
-			return merged
-		}
-	}
-	if oneOf, ok := schema["oneOf"].([]any); ok && len(oneOf) > 0 {
+		composed = merged
+	} else if oneOf, ok := schema["oneOf"].([]any); ok && len(oneOf) > 0 {
+		hasComposition = true
 		if sm, ok := oneOf[0].(map[string]any); ok {
-			return SynthesizeExample(sm)
+			composed = SynthesizeExample(sm)
+		}
+	} else if anyOf, ok := schema["anyOf"].([]any); ok && len(anyOf) > 0 {
+		hasComposition = true
+		if sm, ok := anyOf[0].(map[string]any); ok {
+			composed = SynthesizeExample(sm)
 		}
 	}
-	if anyOf, ok := schema["anyOf"].([]any); ok && len(anyOf) > 0 {
-		if sm, ok := anyOf[0].(map[string]any); ok {
-			return SynthesizeExample(sm)
+	if hasComposition {
+		parentObj := synthesizeObjectFields(schema)
+		if cm, ok := composed.(map[string]any); ok {
+			for k, v := range parentObj {
+				if _, exists := cm[k]; !exists {
+					cm[k] = v
+				}
+			}
+			return cm
 		}
+		if len(parentObj) > 0 {
+			return parentObj
+		}
+		return composed
 	}
 
 	typ := firstSchemaType(schema)
@@ -612,25 +746,7 @@ func SynthesizeExample(schema map[string]any) any {
 
 	switch typ {
 	case "object":
-		obj := map[string]any{}
-		props, _ := schema["properties"].(map[string]any)
-		req := config.ExtractRequired(schema)
-		if len(req) > 0 {
-			for _, k := range req {
-				if ps, ok := props[k].(map[string]any); ok {
-					obj[k] = SynthesizeExample(ps)
-				} else {
-					obj[k] = "string"
-				}
-			}
-		} else {
-			for _, k := range sortedKeys(props) {
-				if ps, ok := props[k].(map[string]any); ok {
-					obj[k] = SynthesizeExample(ps)
-				}
-			}
-		}
-		return obj
+		return synthesizeObjectFields(schema)
 
 	case "array":
 		if itemSchema, ok := schema["items"].(map[string]any); ok {
@@ -669,6 +785,28 @@ func SynthesizeExample(schema map[string]any) any {
 	}
 }
 
+func synthesizeObjectFields(schema map[string]any) map[string]any {
+	obj := map[string]any{}
+	props, _ := schema["properties"].(map[string]any)
+	req := config.ExtractRequired(schema)
+	if len(req) > 0 {
+		for _, k := range req {
+			if ps, ok := props[k].(map[string]any); ok {
+				obj[k] = SynthesizeExample(ps)
+			} else {
+				obj[k] = "string"
+			}
+		}
+	} else {
+		for _, k := range sortedKeys(props) {
+			if ps, ok := props[k].(map[string]any); ok {
+				obj[k] = SynthesizeExample(ps)
+			}
+		}
+	}
+	return obj
+}
+
 func firstSchemaType(schema map[string]any) string {
 	switch t := schema["type"].(type) {
 	case string:
@@ -698,9 +836,9 @@ func firstSchemaType(schema map[string]any) string {
 }
 
 // SyncPackFromOpenAPI reads a local OpenAPI 3.0 / 3.1 JSON spec, computes its
-// SHA-256 digest, and writes a valid, zero-drift .jsonc simulator pack.
+// SHA-256 digest, and atomically writes a valid, zero-drift .jsonc simulator pack.
 func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncResult, error) {
-	raw, err := os.ReadFile(specPath)
+	raw, err := readBoundedRegularFile(specPath)
 	if err != nil {
 		return nil, fmt.Errorf("read OpenAPI spec %q: %w", specPath, err)
 	}
@@ -751,16 +889,17 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 		},
 	}
 
+	normBase := strings.TrimRight(basePath, "/")
 	for _, specPathKey := range sortedKeys(pathsObj) {
 		item, ok := pathsObj[specPathKey].(map[string]any)
 		if !ok {
 			continue
 		}
 		routePath := convertOpenAPIPath(specPathKey)
-		if basePath != "" && strings.HasPrefix(routePath, basePath) {
-			trimmed := strings.TrimPrefix(routePath, strings.TrimRight(basePath, "/"))
-			if !strings.HasPrefix(trimmed, "/") {
-				trimmed = "/" + trimmed
+		if normBase != "" && (routePath == normBase || strings.HasPrefix(routePath, normBase+"/")) {
+			trimmed := strings.TrimPrefix(routePath, normBase)
+			if trimmed == "" {
+				trimmed = "/"
 			}
 			routePath = trimmed
 		}
@@ -769,8 +908,14 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 			if !ok {
 				continue
 			}
-			reqSchema := extractRequestSchema(doc, op)
-			status, respSchema := extractFirst2xxResponse(doc, op)
+			reqSchema, err := extractRequestSchema(doc, op)
+			if err != nil {
+				return nil, fmt.Errorf("%s %s requestBody: %w", method, specPathKey, err)
+			}
+			status, respSchema, err := extractFirst2xxResponse(doc, op)
+			if err != nil {
+				return nil, fmt.Errorf("%s %s response: %w", method, specPathKey, err)
+			}
 			var respBody any
 			if len(respSchema) > 0 {
 				respBody = SynthesizeExample(respSchema)
@@ -801,7 +946,8 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 		return nil, err
 	}
 	header := fmt.Sprintf("// Generated by rig pack sync from %s\n", relSource)
-	if err := os.WriteFile(absOut, append([]byte(header), append(encoded, '\n')...), 0o644); err != nil {
+	content := append([]byte(header), append(encoded, '\n')...)
+	if err := writeFileAtomic(absOut, content, 0o644); err != nil {
 		return nil, fmt.Errorf("write pack %q: %w", outPath, err)
 	}
 
@@ -813,6 +959,41 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 		OutPath:    outPath,
 		Routes:     len(pack.Routes),
 	}, nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".rig-pack-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func convertOpenAPIPath(p string) string {

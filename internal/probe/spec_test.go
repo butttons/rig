@@ -211,7 +211,7 @@ func TestSyncPackFromOpenAPIRoundTrip(t *testing.T) {
 
 func TestRunSpecDriftKinds(t *testing.T) {
 	tmp := t.TempDir()
-	specPath, validSHA := writeTempSpec(t, tmp, "openapi.json", sampleOpenAPI31)
+	_, validSHA := writeTempSpec(t, tmp, "openapi.json", sampleOpenAPI31)
 
 	findKind := func(rep *Report, want string) bool {
 		for _, c := range rep.Checks {
@@ -228,7 +228,7 @@ func TestRunSpecDriftKinds(t *testing.T) {
 		p := &config.Pack{
 			Name: "widgets",
 			Spec: &config.PackSpec{
-				Source: specPath,
+				Source: "openapi.json",
 				SHA256: "0000000000000000000000000000000000000000000000000000000000000000",
 			},
 			Routes: []config.RouteSpec{
@@ -260,7 +260,7 @@ func TestRunSpecDriftKinds(t *testing.T) {
 		p := &config.Pack{
 			Name: "widgets",
 			Spec: &config.PackSpec{
-				Source: specPath,
+				Source: "openapi.json",
 				SHA256: validSHA,
 			},
 			Routes: []config.RouteSpec{
@@ -337,6 +337,264 @@ func TestRunSpecDriftKinds(t *testing.T) {
 		}
 		if rep.OK || rep.Errors != 1 {
 			t.Fatalf("expected offline error for remote spec URL, got %+v", rep)
+		}
+	})
+}
+
+func TestSpecSecurityAndEdgeCases(t *testing.T) {
+	tmp := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideSpec, _ := writeTempSpec(t, outsideDir, "secret.json", sampleOpenAPI31)
+	localSpec, _ := writeTempSpec(t, tmp, "openapi.json", sampleOpenAPI31)
+
+	// High #1: reject absolute spec.source
+	t.Run("reject_absolute_spec_source", func(t *testing.T) {
+		p := &config.Pack{
+			Name:   "abs",
+			Spec:   &config.PackSpec{Source: outsideSpec},
+			Routes: []config.RouteSpec{{Method: "GET", Path: "/v1/widgets", Op: "static", Status: 200, Response: map[string]any{}}},
+		}
+		rep, _ := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: p, Source: filepath.Join(tmp, "abs.jsonc")}}, BaseDir: tmp})
+		if rep.OK || rep.Errors != 1 {
+			t.Fatalf("expected error for absolute spec.source, got %+v", rep)
+		}
+	})
+
+	// High #1: reject .. traversal escaping pack/config dir
+	t.Run("reject_traversal_spec_source", func(t *testing.T) {
+		rel, err := filepath.Rel(tmp, outsideSpec)
+		if err != nil {
+			t.Fatalf("rel: %v", err)
+		}
+		p := &config.Pack{
+			Name:   "trav",
+			Spec:   &config.PackSpec{Source: rel},
+			Routes: []config.RouteSpec{{Method: "GET", Path: "/v1/widgets", Op: "static", Status: 200, Response: map[string]any{}}},
+		}
+		rep, _ := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: p, Source: filepath.Join(tmp, "trav.jsonc")}}, BaseDir: tmp})
+		if rep.OK || rep.Errors != 1 {
+			t.Fatalf("expected error for traversal spec.source, got %+v", rep)
+		}
+	})
+
+	// High #1: reject symlink spec.source
+	t.Run("reject_symlink_spec_source", func(t *testing.T) {
+		linkPath := filepath.Join(tmp, "link.json")
+		if err := os.Symlink(localSpec, linkPath); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		p := &config.Pack{
+			Name:   "sym",
+			Spec:   &config.PackSpec{Source: "link.json"},
+			Routes: []config.RouteSpec{{Method: "GET", Path: "/v1/widgets", Op: "static", Status: 200, Response: map[string]any{}}},
+		}
+		rep, _ := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: p, Source: filepath.Join(tmp, "sym.jsonc")}}, BaseDir: tmp})
+		if rep.OK || rep.Errors != 1 {
+			t.Fatalf("expected error for symlink spec.source, got %+v", rep)
+		}
+	})
+
+	// High #2: SynthesizeExample merges allOf + parent properties and preserves null response
+	t.Run("synthesize_allof_parent_and_null_roundtrip", func(t *testing.T) {
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Comp API", "version": "1.0.0"},
+			"paths": {
+				"/v1/comp": {
+					"get": {
+						"responses": {
+							"200": {
+								"description": "ok",
+								"content": {
+									"application/json": {
+										"schema": {
+											"type": "object",
+											"required": ["id", "extra"],
+											"properties": {
+												"extra": {"type": "string"}
+											},
+											"allOf": [
+												{
+													"type": "object",
+													"required": ["id"],
+													"properties": {"id": {"type": "string"}}
+												}
+											]
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"/v1/empty": {
+					"get": {
+						"responses": {
+							"200": {
+								"description": "null body",
+								"content": {
+									"application/json": {
+										"schema": {"type": "null"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}`
+		sp, _ := writeTempSpec(t, tmp, "comp.json", spec)
+		out := filepath.Join(tmp, "comp.jsonc")
+		if _, err := SyncPackFromOpenAPI(sp, "comp", out, ""); err != nil {
+			t.Fatalf("SyncPackFromOpenAPI: %v", err)
+		}
+		pk, err := config.LoadPack(out)
+		if err != nil {
+			t.Fatalf("LoadPack: %v", err)
+		}
+		rep, err := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: pk, Source: out}}, BaseDir: tmp})
+		if err != nil {
+			t.Fatalf("RunSpec: %v", err)
+		}
+		if !rep.OK || rep.Passed != 1 {
+			raw, _ := json.MarshalIndent(rep, "", "  ")
+			t.Fatalf("expected 0 drift for allOf+parent and null schema, got:\n%s", raw)
+		}
+	})
+
+	// High #3: --base-path segment boundary (/v1 must NOT strip /v1beta)
+	t.Run("base_path_segment_boundary", func(t *testing.T) {
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Base API", "version": "1.0.0"},
+			"paths": {
+				"/v1/items": {"get": {"responses": {"200": {"description": "ok"}}}},
+				"/v1beta/items": {"get": {"responses": {"200": {"description": "ok"}}}}
+			}
+		}`
+		sp, _ := writeTempSpec(t, tmp, "base.json", spec)
+		out := filepath.Join(tmp, "base.jsonc")
+		if _, err := SyncPackFromOpenAPI(sp, "base", out, "/v1"); err != nil {
+			t.Fatalf("SyncPackFromOpenAPI: %v", err)
+		}
+		pk, err := config.LoadPack(out)
+		if err != nil {
+			t.Fatalf("LoadPack: %v", err)
+		}
+		got := map[string]bool{}
+		for _, r := range pk.Routes {
+			got[r.Path] = true
+		}
+		if !got["/items"] || !got["/v1beta/items"] {
+			t.Fatalf("expected /items and /v1beta/items, got %+v", got)
+		}
+	})
+
+	// High #4: 3xx status fails as status_class_mismatch & static 404 is NOT skipped
+	t.Run("reject_3xx_and_static_404", func(t *testing.T) {
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Status API", "version": "1.0.0"},
+			"paths": {
+				"/v1/redir": {"get": {"responses": {"200": {"description": "ok"}}}},
+				"/v1/items/{id}": {"get": {"responses": {"200": {"description": "ok"}}}}
+			}
+		}`
+		writeTempSpec(t, tmp, "status.json", spec)
+		p := &config.Pack{
+			Name: "status",
+			Spec: &config.PackSpec{Source: "status.json"},
+			Routes: []config.RouteSpec{
+				{Method: "GET", Path: "/v1/redir", Op: "static", Status: 302, Response: map[string]any{}},
+				{Method: "GET", Path: "/v1/items/:id", Op: "static", Status: 404, Response: map[string]any{}},
+			},
+		}
+		rep, _ := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: p, Source: filepath.Join(tmp, "status.jsonc")}}, BaseDir: tmp})
+		if rep.OK || len(rep.Checks[0].Findings) != 2 {
+			raw, _ := json.MarshalIndent(rep, "", "  ")
+			t.Fatalf("expected 2 status_class_mismatch findings, got:\n%s", raw)
+		}
+	})
+
+	// Medium #6: oneOf requires EXACTLY ONE match
+	t.Run("oneof_exact_single_match", func(t *testing.T) {
+		schema := map[string]any{
+			"oneOf": []any{
+				map[string]any{"type": "number"},
+				map[string]any{"type": "integer"},
+			},
+		}
+		if v := config.ValidateJSONSchema("$", schema, float64(42)); len(v) == 0 {
+			t.Fatalf("expected oneOf violation when value matches 2 branches")
+		}
+		if v := config.ValidateJSONSchema("$", schema, float64(3.14)); len(v) != 0 {
+			t.Fatalf("expected valid oneOf when value matches exactly 1 branch, got %+v", v)
+		}
+	})
+
+	// Medium #7: external / unresolved $ref fails explicitly
+	t.Run("reject_external_and_unresolved_ref", func(t *testing.T) {
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "BadRef", "version": "1.0.0"},
+			"paths": {
+				"/v1/ext": {
+					"get": {
+						"responses": {
+							"200": {"content": {"application/json": {"schema": {"$ref": "https://example.com/other.json#/Foo"}}}}
+						}
+					}
+				},
+				"/v1/missing": {
+					"get": {
+						"responses": {
+							"200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/DoesNotExist"}}}}
+						}
+					}
+				}
+			}
+		}`
+		sp, _ := writeTempSpec(t, tmp, "badref.json", spec)
+		if _, err := SyncPackFromOpenAPI(sp, "badref", filepath.Join(tmp, "badref.jsonc"), ""); err == nil {
+			t.Fatalf("expected SyncPackFromOpenAPI to fail on external/unresolved $ref")
+		}
+		p := &config.Pack{
+			Name: "badref",
+			Spec: &config.PackSpec{Source: "badref.json"},
+			Routes: []config.RouteSpec{
+				{Method: "GET", Path: "/v1/ext", Op: "static", Status: 200, Response: map[string]any{}},
+				{Method: "GET", Path: "/v1/missing", Op: "static", Status: 200, Response: map[string]any{}},
+			},
+		}
+		rep, _ := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: p, Source: filepath.Join(tmp, "badref.jsonc")}}, BaseDir: tmp})
+		if rep.OK || len(rep.Checks[0].Findings) != 2 {
+			raw, _ := json.MarshalIndent(rep, "", "  ")
+			t.Fatalf("expected 2 schema_violation findings for bad $refs, got:\n%s", raw)
+		}
+	})
+
+	// Medium #8: strict base_path matching (must NOT fall back to raw route path)
+	t.Run("strict_base_path_matching", func(t *testing.T) {
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "StrictBase", "version": "1.0.0"},
+			"paths": {
+				"/items": {"get": {"responses": {"200": {"description": "ok"}}}}
+			}
+		}`
+		writeTempSpec(t, tmp, "strict.json", spec)
+		p := &config.Pack{
+			Name:     "strict",
+			BasePath: "/v1",
+			Spec:     &config.PackSpec{Source: "strict.json"},
+			Routes: []config.RouteSpec{
+				{Method: "GET", Path: "/items", Op: "static", Status: 200, Response: map[string]any{}},
+			},
+		}
+		rep, _ := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: p, Source: filepath.Join(tmp, "strict.jsonc")}}, BaseDir: tmp})
+		if rep.OK || len(rep.Checks[0].Findings) != 1 || rep.Checks[0].Findings[0].Kind != "missing_in_spec" {
+			raw, _ := json.MarshalIndent(rep, "", "  ")
+			t.Fatalf("expected missing_in_spec for /v1/items, got:\n%s", raw)
 		}
 	})
 }

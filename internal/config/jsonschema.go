@@ -42,16 +42,20 @@ func ValidateJSONSchema(path string, schema map[string]any, val any) []SchemaVio
 		}
 	}
 
-	// oneOf: value must satisfy at least one subschema (OpenAPI validation treats
-	// matching zero branches as a violation).
+	// oneOf: value must satisfy EXACTLY ONE subschema.
 	if oneOf, ok := schema["oneOf"].([]any); ok && len(oneOf) > 0 {
-		if !matchesAnySubschema(path, oneOf, val) {
+		matches := countMatchingSubschemas(path, oneOf, val)
+		if matches != 1 {
+			msg := fmt.Sprintf("%s: value of type %s does not match any oneOf branch", path, JSONType(val))
+			if matches > 1 {
+				msg = fmt.Sprintf("%s: value of type %s matches %d oneOf branches (expected exactly 1)", path, JSONType(val), matches)
+			}
 			out = append(out, SchemaViolation{
 				Kind:     "schema_violation",
 				Path:     path,
 				Expected: "oneOf",
 				Actual:   JSONType(val),
-				Message:  fmt.Sprintf("%s: value of type %s does not match any oneOf branch", path, JSONType(val)),
+				Message:  msg,
 			})
 			return out
 		}
@@ -59,7 +63,7 @@ func ValidateJSONSchema(path string, schema map[string]any, val any) []SchemaVio
 
 	// anyOf: value must satisfy at least one subschema.
 	if anyOf, ok := schema["anyOf"].([]any); ok && len(anyOf) > 0 {
-		if !matchesAnySubschema(path, anyOf, val) {
+		if countMatchingSubschemas(path, anyOf, val) == 0 {
 			out = append(out, SchemaViolation{
 				Kind:     "schema_violation",
 				Path:     path,
@@ -243,17 +247,43 @@ func schemaTypeMatches(want string, val any, actual string) bool {
 	return false
 }
 
-func matchesAnySubschema(path string, branches []any, val any) bool {
+// SchemaAllowsNull reports whether schema explicitly permits JSON null.
+func SchemaAllowsNull(schema map[string]any) bool {
+	if len(schema) == 0 {
+		return false
+	}
+	if nullable, ok := schema["nullable"].(bool); ok && nullable {
+		return true
+	}
+	for _, t := range extractSchemaTypes(schema["type"]) {
+		if t == "null" {
+			return true
+		}
+	}
+	for _, key := range []string{"oneOf", "anyOf"} {
+		if branches, ok := schema[key].([]any); ok {
+			for _, b := range branches {
+				if bm, ok := b.(map[string]any); ok && SchemaAllowsNull(bm) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func countMatchingSubschemas(path string, branches []any, val any) int {
+	matches := 0
 	for _, b := range branches {
 		subMap, ok := b.(map[string]any)
 		if !ok {
 			continue
 		}
 		if len(ValidateJSONSchema(path, subMap, val)) == 0 {
-			return true
+			matches++
 		}
 	}
-	return false
+	return matches
 }
 
 func jsonEqual(a, b any) bool {

@@ -656,8 +656,17 @@ func (e *Engine) handleControl(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const maxSimBodyBytes = 10 << 20 // 10 MiB safety cap
+
 func (e *Engine) handlePackRequest(w http.ResponseWriter, r *http.Request) {
-	rawBody, _ := io.ReadAll(r.Body)
+	r.Body = http.MaxBytesReader(w, r.Body, maxSimBodyBytes)
+	rawBody, readErr := io.ReadAll(r.Body)
+	if readErr != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error": fmt.Sprintf("request body exceeds maximum size of %d bytes", maxSimBodyBytes),
+		})
+		return
+	}
 	parsedBody := parseRequestBody(r.Header.Get("Content-Type"), rawBody)
 	rawBodyTrimmed := bytes.TrimSpace(rawBody)
 
@@ -798,7 +807,14 @@ func (e *Engine) handlePackRequest(w http.ResponseWriter, r *http.Request) {
 					Status:  status,
 				})
 			}
-			writeJSON(w, status, respPayload)
+			if matched.spec.Op == "static" && respPayload == nil && status != http.StatusNoContent && config.SchemaAllowsNull(matched.spec.ResponseSchema) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("null"))
+		return
+	}
+
+	writeJSON(w, status, respPayload)
 			return
 		}
 	}
@@ -842,6 +858,13 @@ func (e *Engine) handlePackRequest(w http.ResponseWriter, r *http.Request) {
 			b, _ := json.Marshal(ev.Data)
 			fmt.Fprintf(w, "data: %s\n\n", string(b))
 		}
+		return
+	}
+
+	if matched.spec.Op == "static" && respPayload == nil && status != http.StatusNoContent && config.SchemaAllowsNull(matched.spec.ResponseSchema) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("null"))
 		return
 	}
 
