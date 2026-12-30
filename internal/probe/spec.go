@@ -378,15 +378,24 @@ func resolveSpecPath(src, packSource, baseDir string) (string, error) {
 	}
 
 	var roots []string
-	if packSource != "" && !strings.HasPrefix(packSource, "embedded://") {
-		if absPackDir, err := filepath.Abs(filepath.Dir(packSource)); err == nil {
-			roots = append(roots, absPackDir)
+	var realRoots []string
+	addRoot := func(dir string) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return
+		}
+		roots = append(roots, abs)
+		if realDir, err := filepath.EvalSymlinks(abs); err == nil {
+			realRoots = append(realRoots, realDir)
+		} else {
+			realRoots = append(realRoots, abs)
 		}
 	}
+	if packSource != "" && !strings.HasPrefix(packSource, "embedded://") {
+		addRoot(filepath.Dir(packSource))
+	}
 	if baseDir != "" {
-		if absBase, err := filepath.Abs(baseDir); err == nil {
-			roots = append(roots, absBase)
-		}
+		addRoot(baseDir)
 	}
 
 	var tried []string
@@ -394,21 +403,40 @@ func resolveSpecPath(src, packSource, baseDir string) (string, error) {
 	for _, root := range roots {
 		cand := filepath.Clean(filepath.Join(root, src))
 		tried = append(tried, cand)
-		// Allow candidate if it stays within ANY configured root (pack dir or config dir).
-		withinAny := false
+		// Lexical containment check against allowed roots before touching disk.
+		withinLex := false
 		for _, r := range roots {
 			if isWithinDir(r, cand) {
-				withinAny = true
+				withinLex = true
 				break
 			}
 		}
-		if !withinAny {
+		if !withinLex {
 			escaped = true
 			continue
 		}
-		if _, err := os.Lstat(cand); err == nil {
-			return cand, nil
+		info, err := os.Lstat(cand)
+		if err != nil {
+			continue
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to follow symlink %q", src)
+		}
+		realCand, err := filepath.EvalSymlinks(cand)
+		if err != nil {
+			return "", fmt.Errorf("resolve OpenAPI spec path %q: %w", src, err)
+		}
+		withinReal := false
+		for _, rr := range realRoots {
+			if isWithinDir(rr, realCand) {
+				withinReal = true
+				break
+			}
+		}
+		if !withinReal {
+			return "", fmt.Errorf("spec.source %q escapes pack/config directory via symlink", src)
+		}
+		return realCand, nil
 	}
 
 	if escaped {
@@ -546,6 +574,27 @@ func extractFirst2xxResponse(doc, op map[string]any) (int, map[string]any, error
 	if len(codes) > 0 {
 		if n, err := strconv.Atoi(codes[0]); err == nil {
 			return n, nil, nil
+		}
+	}
+	// Fallback to 2XX / 2xx / default when no explicit 3-digit 2xx response is declared.
+	for _, key := range []string{"2XX", "2xx", "default"} {
+		respObj, ok := resps[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		if ref, ok := respObj["$ref"].(string); ok && ref != "" {
+			resolved, err := resolveRef(doc, ref)
+			if err != nil {
+				return 0, nil, err
+			}
+			respObj = resolved
+		}
+		if schema := extractJSONContentSchema(respObj); len(schema) > 0 {
+			resolved, err := resolveSchema(doc, schema, map[string]bool{})
+			if err != nil {
+				return 0, nil, err
+			}
+			return http.StatusOK, resolved, nil
 		}
 	}
 	return http.StatusOK, nil, nil
@@ -691,10 +740,7 @@ func SynthesizeExample(schema map[string]any) any {
 	}
 
 	// Merge parent properties/required with allOf/oneOf/anyOf branches.
-	hasComposition := false
-	var composed any
 	if allOf, ok := schema["allOf"].([]any); ok && len(allOf) > 0 {
-		hasComposition = true
 		merged := map[string]any{}
 		for _, sub := range allOf {
 			if sm, ok := sub.(map[string]any); ok {
@@ -705,32 +751,49 @@ func SynthesizeExample(schema map[string]any) any {
 				}
 			}
 		}
-		composed = merged
-	} else if oneOf, ok := schema["oneOf"].([]any); ok && len(oneOf) > 0 {
-		hasComposition = true
-		if sm, ok := oneOf[0].(map[string]any); ok {
-			composed = SynthesizeExample(sm)
-		}
-	} else if anyOf, ok := schema["anyOf"].([]any); ok && len(anyOf) > 0 {
-		hasComposition = true
-		if sm, ok := anyOf[0].(map[string]any); ok {
-			composed = SynthesizeExample(sm)
-		}
-	}
-	if hasComposition {
 		parentObj := synthesizeObjectFields(schema)
-		if cm, ok := composed.(map[string]any); ok {
-			for k, v := range parentObj {
-				if _, exists := cm[k]; !exists {
-					cm[k] = v
-				}
+		for k, v := range parentObj {
+			if _, exists := merged[k]; !exists {
+				merged[k] = v
 			}
-			return cm
 		}
-		if len(parentObj) > 0 {
-			return parentObj
+		return merged
+	}
+	if oneOf, ok := schema["oneOf"].([]any); ok && len(oneOf) > 0 {
+		parentObj := synthesizeObjectFields(schema)
+		var fallback any
+		for i, sub := range oneOf {
+			sm, ok := sub.(map[string]any)
+			if !ok {
+				continue
+			}
+			cand := mergeParentFields(SynthesizeExample(sm), parentObj)
+			if i == 0 || fallback == nil {
+				fallback = cand
+			}
+			if len(config.ValidateJSONSchema("$", schema, cand)) == 0 {
+				return cand
+			}
 		}
-		return composed
+		return fallback
+	}
+	if anyOf, ok := schema["anyOf"].([]any); ok && len(anyOf) > 0 {
+		parentObj := synthesizeObjectFields(schema)
+		var fallback any
+		for i, sub := range anyOf {
+			sm, ok := sub.(map[string]any)
+			if !ok {
+				continue
+			}
+			cand := mergeParentFields(SynthesizeExample(sm), parentObj)
+			if i == 0 || fallback == nil {
+				fallback = cand
+			}
+			if len(config.ValidateJSONSchema("$", schema, cand)) == 0 {
+				return cand
+			}
+		}
+		return fallback
 	}
 
 	typ := firstSchemaType(schema)
@@ -783,6 +846,25 @@ func SynthesizeExample(schema map[string]any) any {
 	default:
 		return "string"
 	}
+}
+
+func mergeParentFields(branch any, parentObj map[string]any) any {
+	if cm, ok := branch.(map[string]any); ok {
+		out := make(map[string]any, len(cm)+len(parentObj))
+		for k, v := range cm {
+			out[k] = v
+		}
+		for k, v := range parentObj {
+			if _, exists := out[k]; !exists {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	if len(parentObj) > 0 {
+		return parentObj
+	}
+	return branch
 }
 
 func synthesizeObjectFields(schema map[string]any) map[string]any {
@@ -854,7 +936,7 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 	sum := sha256.Sum256(raw)
 	sha := hex.EncodeToString(sum[:])
 
-	// Compute relative spec.source path from outPath's directory.
+	// Compute relative spec.source path from outPath's directory and verify containment.
 	absSpec, err := filepath.Abs(specPath)
 	if err != nil {
 		absSpec = specPath
@@ -863,7 +945,26 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 	if err != nil {
 		absOut = outPath
 	}
-	relSource, err := filepath.Rel(filepath.Dir(absOut), absSpec)
+	outDir := filepath.Dir(absOut)
+	realSpec := absSpec
+	if rs, err := filepath.EvalSymlinks(absSpec); err == nil {
+		realSpec = rs
+	}
+	allowed := false
+	for _, root := range []string{outDir, filepath.Dir(outDir)} {
+		realRoot := root
+		if rr, err := filepath.EvalSymlinks(root); err == nil {
+			realRoot = rr
+		}
+		if isWithinDir(realRoot, realSpec) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return nil, fmt.Errorf("OpenAPI spec %q is outside the pack/config directory %q; copy it into the pack or config directory first", specPath, outDir)
+	}
+	relSource, err := filepath.Rel(outDir, absSpec)
 	if err != nil {
 		relSource = specPath
 	}
@@ -896,7 +997,10 @@ func SyncPackFromOpenAPI(specPath, packName, outPath, basePath string) (*SyncRes
 			continue
 		}
 		routePath := convertOpenAPIPath(specPathKey)
-		if normBase != "" && (routePath == normBase || strings.HasPrefix(routePath, normBase+"/")) {
+		if normBase != "" {
+			if routePath != normBase && !strings.HasPrefix(routePath, normBase+"/") {
+				return nil, fmt.Errorf("OpenAPI path %q does not start with --base-path %q (omit --base-path or split into separate packs)", specPathKey, normBase)
+			}
 			trimmed := strings.TrimPrefix(routePath, normBase)
 			if trimmed == "" {
 				trimmed = "/"

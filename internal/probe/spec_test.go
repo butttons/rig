@@ -462,9 +462,29 @@ func TestSpecSecurityAndEdgeCases(t *testing.T) {
 		}
 	})
 
-	// High #3: --base-path segment boundary (/v1 must NOT strip /v1beta)
+	// High #3: --base-path segment boundary (/v1 must NOT strip /v1beta; reject mismatched paths)
 	t.Run("base_path_segment_boundary", func(t *testing.T) {
-		spec := `{
+		okSpec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Base API", "version": "1.0.0"},
+			"paths": {
+				"/v1/items": {"get": {"responses": {"200": {"description": "ok"}}}}
+			}
+		}`
+		spOK, _ := writeTempSpec(t, tmp, "base_ok.json", okSpec)
+		out := filepath.Join(tmp, "base.jsonc")
+		if _, err := SyncPackFromOpenAPI(spOK, "base", out, "/v1"); err != nil {
+			t.Fatalf("SyncPackFromOpenAPI ok: %v", err)
+		}
+		pk, err := config.LoadPack(out)
+		if err != nil {
+			t.Fatalf("LoadPack: %v", err)
+		}
+		if len(pk.Routes) != 1 || pk.Routes[0].Path != "/items" {
+			t.Fatalf("expected /items, got %+v", pk.Routes)
+		}
+
+		badSpec := `{
 			"openapi": "3.1.0",
 			"info": {"title": "Base API", "version": "1.0.0"},
 			"paths": {
@@ -472,21 +492,9 @@ func TestSpecSecurityAndEdgeCases(t *testing.T) {
 				"/v1beta/items": {"get": {"responses": {"200": {"description": "ok"}}}}
 			}
 		}`
-		sp, _ := writeTempSpec(t, tmp, "base.json", spec)
-		out := filepath.Join(tmp, "base.jsonc")
-		if _, err := SyncPackFromOpenAPI(sp, "base", out, "/v1"); err != nil {
-			t.Fatalf("SyncPackFromOpenAPI: %v", err)
-		}
-		pk, err := config.LoadPack(out)
-		if err != nil {
-			t.Fatalf("LoadPack: %v", err)
-		}
-		got := map[string]bool{}
-		for _, r := range pk.Routes {
-			got[r.Path] = true
-		}
-		if !got["/items"] || !got["/v1beta/items"] {
-			t.Fatalf("expected /items and /v1beta/items, got %+v", got)
+		spBad, _ := writeTempSpec(t, tmp, "base_bad.json", badSpec)
+		if _, err := SyncPackFromOpenAPI(spBad, "base", filepath.Join(tmp, "base_bad.jsonc"), "/v1"); err == nil {
+			t.Fatalf("expected error when spec contains /v1beta/items outside --base-path /v1")
 		}
 	})
 
@@ -595,6 +603,127 @@ func TestSpecSecurityAndEdgeCases(t *testing.T) {
 		if rep.OK || len(rep.Checks[0].Findings) != 1 || rep.Checks[0].Findings[0].Kind != "missing_in_spec" {
 			raw, _ := json.MarshalIndent(rep, "", "  ")
 			t.Fatalf("expected missing_in_spec for /v1/items, got:\n%s", raw)
+		}
+	})
+
+	// R2 #1: intermediate-directory symlink escape
+	t.Run("reject_intermediate_symlink_dir", func(t *testing.T) {
+		linkDir := filepath.Join(tmp, "linkdir")
+		if err := os.Symlink(outsideDir, linkDir); err != nil {
+			t.Fatalf("symlink dir: %v", err)
+		}
+		p := &config.Pack{
+			Name:   "symdir",
+			Spec:   &config.PackSpec{Source: "linkdir/secret.json"},
+			Routes: []config.RouteSpec{{Method: "GET", Path: "/v1/widgets", Op: "static", Status: 200, Response: map[string]any{}}},
+		}
+		rep, _ := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: p, Source: filepath.Join(tmp, "symdir.jsonc")}}, BaseDir: tmp})
+		if rep.OK || rep.Errors != 1 {
+			t.Fatalf("expected error for intermediate symlink directory escape, got %+v", rep)
+		}
+	})
+
+	// R2 #2: SynthesizeExample picks a oneOf branch matching EXACTLY 1 branch with parent required fields
+	t.Run("synthesize_oneof_with_parent_required", func(t *testing.T) {
+		schema := map[string]any{
+			"type":     "object",
+			"required": []any{"id"},
+			"properties": map[string]any{
+				"id": map[string]any{"type": "string"},
+			},
+			"oneOf": []any{
+				map[string]any{
+					"type":     "object",
+					"required": []any{"kind", "a"},
+					"properties": map[string]any{
+						"kind": map[string]any{"type": "string", "enum": []any{"alpha"}},
+						"a":    map[string]any{"type": "integer"},
+					},
+				},
+				map[string]any{
+					"type":     "object",
+					"required": []any{"kind", "b"},
+					"properties": map[string]any{
+						"kind": map[string]any{"type": "string", "enum": []any{"beta"}},
+						"b":    map[string]any{"type": "boolean"},
+					},
+				},
+			},
+		}
+		ex := SynthesizeExample(schema)
+		if violations := config.ValidateJSONSchema("$", schema, ex); len(violations) > 0 {
+			t.Fatalf("synthesized oneOf example failed validation: %+v (ex=%+v)", violations, ex)
+		}
+	})
+
+	// R2 #3: 2XX-only and default-only OpenAPI specs sync cleanly and pass probe --spec
+	t.Run("sync_2XX_and_default_only_responses", func(t *testing.T) {
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "RangeResp API", "version": "1.0.0"},
+			"paths": {
+				"/v1/twoxx": {
+					"get": {
+						"responses": {
+							"2XX": {
+								"description": "ok",
+								"content": {
+									"application/json": {
+										"schema": {
+											"type": "object",
+											"required": ["ok"],
+											"properties": {"ok": {"type": "boolean"}}
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"/v1/default": {
+					"get": {
+						"responses": {
+							"default": {
+								"description": "default",
+								"content": {
+									"application/json": {
+										"schema": {
+											"type": "object",
+											"required": ["msg"],
+											"properties": {"msg": {"type": "string"}}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}`
+		sp, _ := writeTempSpec(t, tmp, "rangeresp.json", spec)
+		out := filepath.Join(tmp, "rangeresp.jsonc")
+		if _, err := SyncPackFromOpenAPI(sp, "rangeresp", out, ""); err != nil {
+			t.Fatalf("SyncPackFromOpenAPI: %v", err)
+		}
+		pk, err := config.LoadPack(out)
+		if err != nil {
+			t.Fatalf("LoadPack: %v", err)
+		}
+		rep, err := RunSpec(Options{Packs: []packs.LoadedPack{{Pack: pk, Source: out}}, BaseDir: tmp})
+		if err != nil {
+			t.Fatalf("RunSpec: %v", err)
+		}
+		if !rep.OK || rep.Passed != 1 {
+			raw, _ := json.MarshalIndent(rep, "", "  ")
+			t.Fatalf("expected 0 drift for 2XX/default-only spec, got:\n%s", raw)
+		}
+	})
+
+	// R2 #4: SyncPackFromOpenAPI rejects --from-openapi outside the pack/config root
+	t.Run("reject_outside_root_from_openapi", func(t *testing.T) {
+		out := filepath.Join(tmp, "packs", "escaped.jsonc")
+		if _, err := SyncPackFromOpenAPI(outsideSpec, "escaped", out, ""); err == nil {
+			t.Fatalf("expected error when --from-openapi is outside pack/config root")
 		}
 	})
 }
