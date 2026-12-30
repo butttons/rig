@@ -28,6 +28,7 @@ var (
 	reIdent     = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	reOrderBy   = regexp.MustCompile(`(?i)^[a-z_][a-z0-9_]*(\s+(asc|desc))?(\s*,\s*[a-z_][a-z0-9_]*(\s+(asc|desc))?)*$`)
 	reFlowID    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+	reExtStep   = regexp.MustCompile(`^ext\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
 	reSHA256    = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	validOps    = map[string]bool{"select": true, "insert": true, "update": true, "delete": true, "static": true, "sse": true}
 	validMethod = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true, "OPTIONS": true}
@@ -430,12 +431,12 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 	}
 	for i, st := range f.Steps {
 		ptr := fmt.Sprintf("/steps/%d", i)
-		if !validStep[st.Kind] {
+		if !validStep[st.Kind] && !reExtStep.MatchString(st.Kind) {
 			errs = append(errs, ValidationError{
 				File:    file,
 				Pointer: ptr + "/kind",
 				Message: fmt.Sprintf("unknown step kind %q", st.Kind),
-				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.*, mote.*, ui.* (see `rig schema flow`)",
+				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.*, mote.*, ui.*, ext.<name>.<verb> (see `rig schema flow`)",
 			})
 			continue
 		}

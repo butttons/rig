@@ -83,6 +83,14 @@ func TestSimHardeningWhereFiltering(t *testing.T) {
 	if code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for unscoped UPDATE, got %d", code)
 	}
+	// Empty where map on DELETE/UPDATE must also fail with 400.
+	if _, _, err := buildWhereStrict(nil, map[string]string{"id": "TEXT"}, &EvalContext{}, true); err == nil {
+		t.Fatalf("expected error for empty where on requireAll mutation")
+	}
+	// Invalid pack name rejected at registration.
+	if _, err := NewEngine([]*config.Pack{{Name: "bad;pack", Routes: []config.RouteSpec{{Method: "GET", Path: "/x", Op: "static"}}}}, nil); err == nil {
+		t.Fatalf("expected error for invalid pack name")
+	}
 	_, _, body, _ = eng.Probe("where-test", "GET", "/items", nil, nil)
 	if !strings.Contains(string(body), "alpha") || !strings.Contains(string(body), "beta") {
 		t.Fatalf("rows were unexpectedly mutated: %s", body)

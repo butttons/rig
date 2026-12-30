@@ -1,6 +1,7 @@
 package pgproxy
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,9 +49,11 @@ const (
 )
 
 type cacheEntry struct {
+	key        string
 	wireBytes  []byte
 	expiresAt  time.Time
 	writeEpoch uint64
+	elem       *list.Element
 }
 
 // Proxy is a wire-level Postgres proxy that caches read-only SELECT responses
@@ -58,8 +62,8 @@ type Proxy struct {
 	opts Options
 
 	mu         sync.RWMutex
-	cache      map[string]cacheEntry
-	cacheOrder []string
+	cache      map[string]*cacheEntry
+	lru        *list.List
 	cacheBytes int64
 
 	hits            atomic.Uint64
@@ -88,7 +92,8 @@ func New(opts Options) *Proxy {
 	}
 	return &Proxy{
 		opts:  opts,
-		cache: make(map[string]cacheEntry),
+		cache: make(map[string]*cacheEntry),
+		lru:   list.New(),
 		conns: make(map[net.Conn]struct{}),
 	}
 }
@@ -114,7 +119,7 @@ func (p *Proxy) Stats() StatsSnapshot {
 func (p *Proxy) ClearCache() {
 	p.mu.Lock()
 	clear(p.cache)
-	p.cacheOrder = nil
+	p.lru.Init()
 	p.cacheBytes = 0
 	p.mu.Unlock()
 }
@@ -203,17 +208,39 @@ func (p *Proxy) closeAllConns() {
 }
 
 func connIdentityKey(startup *pgproto3.StartupMessage) string {
-	if startup == nil {
+	if startup == nil || len(startup.Parameters) == 0 {
 		return ""
 	}
-	params := startup.Parameters
-	return strings.Join([]string{
-		params["database"],
-		params["user"],
-		params["search_path"],
-		params["role"],
-		params["client_encoding"],
-	}, "\x00")
+	keys := make([]string, 0, len(startup.Parameters))
+	for k := range startup.Parameters {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(startup.Parameters[k])
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
+func isSessionMutatingQuery(sql string) bool {
+	trimmed := strings.TrimSpace(sql)
+	if trimmed == "" {
+		return false
+	}
+	upper := strings.ToUpper(trimmed)
+	for _, kw := range []string{"SET ", "SET\t", "RESET ", "RESET;", "DISCARD ", "BEGIN", "START TRANSACTION"} {
+		if strings.HasPrefix(upper, kw) {
+			return true
+		}
+	}
+	if upper == "RESET" || upper == "SET" || upper == "DISCARD" {
+		return true
+	}
+	return false
 }
 
 // Addr returns the listener address if serving.
@@ -334,7 +361,8 @@ func (p *Proxy) handleConn(ctx context.Context, clientConn net.Conn) {
 ready:
 	_ = clientConn.SetDeadline(time.Time{})
 	_ = upConn.SetDeadline(time.Time{})
-	connKey := hashString(connIdentityKey(startup))
+	baseConnKey := hashString(connIdentityKey(startup))
+	var sessionEpoch uint64
 	prepared := make(map[string]string)
 	upstreamParsed := make(map[string]string)
 	portals := make(map[string]portalInfo)
@@ -355,7 +383,7 @@ ready:
 			return
 
 		case *pgproto3.Query:
-			if err := p.handleSimpleQuery(clientConn, upConn, backend, frontend, connKey, m, &txStatus); err != nil {
+			if err := p.handleSimpleQuery(clientConn, upConn, backend, frontend, baseConnKey, &sessionEpoch, m, &txStatus); err != nil {
 				return
 			}
 
@@ -381,14 +409,14 @@ ready:
 
 		case *pgproto3.Flush:
 			extBatch = append(extBatch, &pgproto3.Flush{})
-			if err := p.handleExtendedFlush(clientConn, upConn, frontend, extBatch, prepared, upstreamParsed, portals, &inExtendedError); err != nil {
+			if err := p.handleExtendedFlush(clientConn, upConn, backend, frontend, &sessionEpoch, extBatch, prepared, upstreamParsed, portals, &inExtendedError); err != nil {
 				return
 			}
 			extBatch = extBatch[:0]
 
 		case *pgproto3.Sync:
 			extBatch = append(extBatch, &pgproto3.Sync{})
-			if err := p.handleExtendedBatch(clientConn, upConn, backend, frontend, connKey, extBatch, prepared, upstreamParsed, portals, &txStatus, &inExtendedError); err != nil {
+			if err := p.handleExtendedBatch(clientConn, upConn, backend, frontend, baseConnKey, &sessionEpoch, extBatch, prepared, upstreamParsed, portals, &txStatus, &inExtendedError); err != nil {
 				return
 			}
 			extBatch = extBatch[:0]
@@ -421,8 +449,11 @@ const (
 	expectExecuteDone
 )
 
-func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend, connKey string, q *pgproto3.Query, txStatus *byte) error {
+func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend, baseConnKey string, sessionEpoch *uint64, q *pgproto3.Query, txStatus *byte) error {
 	sql := q.String
+	if isSessionMutatingQuery(sql) {
+		*sessionEpoch++
+	}
 	if HasFreshMarker(sql, p.opts.FreshMarker) {
 		p.bypasses.Add(1)
 	}
@@ -434,7 +465,7 @@ func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3
 	cacheable := IsCacheableSelect(sql, p.opts.FreshMarker) && *txStatus == 'I'
 	cacheKey := ""
 	if cacheable {
-		cacheKey = "simple:" + connKey + ":" + hashString(strings.TrimSpace(sql))
+		cacheKey = fmt.Sprintf("simple:%s:%d:%s", baseConnKey, *sessionEpoch, hashString(strings.TrimSpace(sql)))
 		if wire, ok := p.lookupCache(cacheKey); ok {
 			_, err := clientConn.Write(wire)
 			return err
@@ -450,14 +481,14 @@ func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3
 		return err
 	}
 
-	wire, hadErr, hadCopy, readyTx, err := relayUntilReady(clientConn, upConn, backend, frontend)
+	wire, hadErr, hadCopy, overflow, readyTx, err := relayUntilReady(clientConn, upConn, backend, frontend)
 	if err != nil {
 		return err
 	}
 	if readyTx != 0 {
 		*txStatus = readyTx
 	}
-	if cacheable && !hadErr && !hadCopy && readyTx == 'I' {
+	if cacheable && !hadErr && !hadCopy && !overflow && readyTx == 'I' {
 		p.storeCache(cacheKey, wire)
 	}
 	return nil
@@ -465,7 +496,9 @@ func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3
 
 func (p *Proxy) handleExtendedFlush(
 	clientConn, upConn net.Conn,
+	backend *pgproto3.Backend,
 	frontend *pgproto3.Frontend,
+	sessionEpoch *uint64,
 	batch []pgproto3.FrontendMessage,
 	prepared map[string]string,
 	upstreamParsed map[string]string,
@@ -496,6 +529,9 @@ func (p *Proxy) handleExtendedFlush(
 				}
 			case *pgproto3.Execute:
 				pi := portals[m.Portal]
+				if isSessionMutatingQuery(pi.sql) {
+					*sessionEpoch++
+				}
 				if HasFreshMarker(pi.sql, p.opts.FreshMarker) {
 					p.bypasses.Add(1)
 				}
@@ -532,7 +568,7 @@ func (p *Proxy) handleExtendedFlush(
 		return nil
 	}
 
-	hadErr, err := relayFlushResponses(clientConn, frontend, expected)
+	hadErr, err := relayFlushResponses(clientConn, upConn, backend, frontend, expected)
 	if err != nil {
 		return err
 	}
@@ -548,7 +584,8 @@ func (p *Proxy) handleExtendedBatch(
 	clientConn, upConn net.Conn,
 	backend *pgproto3.Backend,
 	frontend *pgproto3.Frontend,
-	connKey string,
+	baseConnKey string,
+	sessionEpoch *uint64,
 	batch []pgproto3.FrontendMessage,
 	prepared map[string]string,
 	upstreamParsed map[string]string,
@@ -568,7 +605,7 @@ func (p *Proxy) handleExtendedBatch(
 		if _, err := upConn.Write(outBuf); err != nil {
 			return err
 		}
-		_, _, _, readyTx, err := relayUntilReady(clientConn, upConn, backend, frontend)
+		_, _, _, _, readyTx, err := relayUntilReady(clientConn, upConn, backend, frontend)
 		if err != nil {
 			return err
 		}
@@ -623,6 +660,10 @@ func (p *Proxy) handleExtendedBatch(
 			execSQL = pi.sql
 			execParamKey = pi.paramKey
 			shapeParts = append(shapeParts, fmt.Sprintf("E:%s:%d", m.Portal, m.MaxRows))
+			if isSessionMutatingQuery(pi.sql) {
+				*sessionEpoch++
+				cacheable = false
+			}
 			if HasFreshMarker(pi.sql, p.opts.FreshMarker) {
 				p.bypasses.Add(1)
 			}
@@ -649,16 +690,19 @@ func (p *Proxy) handleExtendedBatch(
 		}
 	}
 
-	if execCount != 1 || execSQL == "" || needsUpstreamParse {
+	if execCount != 1 || execSQL == "" {
 		cacheable = false
 	}
 
+	canLookupCache := cacheable && !needsUpstreamParse
 	cacheKey := ""
 	if cacheable {
-		cacheKey = "ext:" + connKey + ":" + hashString(strings.Join(shapeParts, "|")+"\x00"+strings.TrimSpace(execSQL)+"\x00"+execParamKey)
-		if wire, ok := p.lookupCache(cacheKey); ok {
-			_, err := clientConn.Write(wire)
-			return err
+		cacheKey = fmt.Sprintf("ext:%s:%d:%s", baseConnKey, *sessionEpoch, hashString(strings.Join(shapeParts, "|")+"\x00"+strings.TrimSpace(execSQL)+"\x00"+execParamKey))
+		if canLookupCache {
+			if wire, ok := p.lookupCache(cacheKey); ok {
+				_, err := clientConn.Write(wire)
+				return err
+			}
 		}
 		p.misses.Add(1)
 	}
@@ -676,7 +720,7 @@ func (p *Proxy) handleExtendedBatch(
 		return err
 	}
 
-	wire, hadErr, hadCopy, readyTx, err := relayUntilReady(clientConn, upConn, backend, frontend)
+	wire, hadErr, hadCopy, overflow, readyTx, err := relayUntilReady(clientConn, upConn, backend, frontend)
 	if err != nil {
 		return err
 	}
@@ -685,7 +729,7 @@ func (p *Proxy) handleExtendedBatch(
 	}
 	if !hadErr {
 		applyUpstreamPreparedState(batch, upstreamParsed)
-		if cacheable && !hadCopy && readyTx == 'I' {
+		if cacheable && !hadCopy && !overflow && readyTx == 'I' {
 			p.storeCache(cacheKey, wire)
 		}
 	}
@@ -696,9 +740,7 @@ func applyUpstreamPreparedState(batch []pgproto3.FrontendMessage, upstreamParsed
 	for _, raw := range batch {
 		switch m := raw.(type) {
 		case *pgproto3.Parse:
-			if m.Name != "" {
-				upstreamParsed[m.Name] = m.Query
-			}
+			upstreamParsed[m.Name] = m.Query
 		case *pgproto3.Close:
 			if m.ObjectType == 'S' {
 				delete(upstreamParsed, m.Name)
@@ -709,26 +751,39 @@ func applyUpstreamPreparedState(batch []pgproto3.FrontendMessage, upstreamParsed
 
 func (p *Proxy) lookupCache(key string) ([]byte, bool) {
 	now := p.opts.Now()
-	p.mu.RLock()
+	p.mu.Lock()
 	entry, ok := p.cache[key]
-	p.mu.RUnlock()
 	if !ok {
-		return nil, false
-	}
-	if now.After(entry.expiresAt) {
-		p.mu.Lock()
-		if cur, exists := p.cache[key]; exists && now.After(cur.expiresAt) {
-			p.cacheBytes -= int64(len(cur.wireBytes))
-			delete(p.cache, key)
-		}
 		p.mu.Unlock()
 		return nil, false
 	}
+	if now.After(entry.expiresAt) {
+		p.removeEntryLocked(entry)
+		p.mu.Unlock()
+		return nil, false
+	}
+	p.lru.MoveToBack(entry.elem)
+	wire := entry.wireBytes
+	writeEpoch := entry.writeEpoch
+	p.mu.Unlock()
+
 	p.hits.Add(1)
-	if entry.writeEpoch < p.writeEpoch.Load() {
+	if writeEpoch < p.writeEpoch.Load() {
 		p.staleAfterWrite.Add(1)
 	}
-	return entry.wireBytes, true
+	return wire, true
+}
+
+func (p *Proxy) removeEntryLocked(entry *cacheEntry) {
+	if entry == nil {
+		return
+	}
+	p.cacheBytes -= int64(len(entry.wireBytes))
+	if entry.elem != nil {
+		p.lru.Remove(entry.elem)
+		entry.elem = nil
+	}
+	delete(p.cache, entry.key)
 }
 
 func (p *Proxy) storeCache(key string, wire []byte) {
@@ -743,42 +798,79 @@ func (p *Proxy) storeCache(key string, wire []byte) {
 	defer p.mu.Unlock()
 
 	if prev, exists := p.cache[key]; exists {
-		p.cacheBytes -= int64(len(prev.wireBytes))
-		delete(p.cache, key)
+		p.removeEntryLocked(prev)
 	}
 
-	// Evict oldest/expired entries until within entry and byte caps.
-	for len(p.cacheOrder) > 0 && (len(p.cache) >= maxCacheEntries || p.cacheBytes+int64(len(cp)) > maxCacheBytes) {
-		oldestKey := p.cacheOrder[0]
-		p.cacheOrder = p.cacheOrder[1:]
-		if entry, ok := p.cache[oldestKey]; ok {
-			p.cacheBytes -= int64(len(entry.wireBytes))
-			delete(p.cache, oldestKey)
+	// Evict least-recently-used entries until within entry and byte caps.
+	for p.lru.Len() > 0 && (len(p.cache) >= maxCacheEntries || p.cacheBytes+int64(len(cp)) > maxCacheBytes) {
+		front := p.lru.Front()
+		if front == nil {
+			break
 		}
-	}
-	// Opportunistically prune expired entries if map still exceeds limit.
-	if len(p.cache) >= maxCacheEntries {
-		for k, entry := range p.cache {
-			if now.After(entry.expiresAt) {
-				p.cacheBytes -= int64(len(entry.wireBytes))
-				delete(p.cache, k)
-			}
-		}
+		p.removeEntryLocked(front.Value.(*cacheEntry))
 	}
 	if len(p.cache) >= maxCacheEntries || p.cacheBytes+int64(len(cp)) > maxCacheBytes {
 		return
 	}
 
-	p.cache[key] = cacheEntry{
+	entry := &cacheEntry{
+		key:        key,
 		wireBytes:  cp,
 		expiresAt:  now.Add(p.opts.ReadCacheTTL),
 		writeEpoch: p.writeEpoch.Load(),
 	}
-	p.cacheOrder = append(p.cacheOrder, key)
+	entry.elem = p.lru.PushBack(entry)
+	p.cache[key] = entry
 	p.cacheBytes += int64(len(cp))
 }
 
-func relayFlushResponses(clientConn net.Conn, frontend *pgproto3.Frontend, expected []flushExpect) (bool, error) {
+func startCopyRelay(upConn net.Conn, backend *pgproto3.Backend) (chan struct{}, chan struct{}) {
+	done := make(chan struct{})
+	stop := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			cMsg, cErr := backend.Receive()
+			if cErr != nil {
+				return
+			}
+			raw, encErr := cMsg.Encode(nil)
+			if encErr != nil {
+				return
+			}
+			if _, wErr := upConn.Write(raw); wErr != nil {
+				return
+			}
+			switch cMsg.(type) {
+			case *pgproto3.CopyDone, *pgproto3.CopyFail, *pgproto3.Terminate:
+				return
+			}
+		}
+	}()
+	return done, stop
+}
+
+func relayFlushResponses(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend, expected []flushExpect) (bool, error) {
+	var copyDone, copyStop chan struct{}
+	stopCopy := func(abort bool) {
+		if copyDone == nil {
+			return
+		}
+		if abort {
+			close(copyStop)
+			return
+		}
+		<-copyDone
+		copyDone = nil
+		copyStop = nil
+	}
+	defer func() { stopCopy(true) }()
+
 	idx := 0
 	for idx < len(expected) {
 		msg, err := frontend.Receive()
@@ -795,6 +887,11 @@ func relayFlushResponses(clientConn net.Conn, frontend *pgproto3.Frontend, expec
 
 		switch msg.(type) {
 		case *pgproto3.NoticeResponse, *pgproto3.NotificationResponse, *pgproto3.ParameterStatus:
+			continue
+		case *pgproto3.CopyInResponse, *pgproto3.CopyBothResponse:
+			if copyDone == nil && backend != nil {
+				copyDone, copyStop = startCopyRelay(upConn, backend)
+			}
 			continue
 		case *pgproto3.ErrorResponse:
 			// Postgres ignores all subsequent extended-query messages until Sync.
@@ -833,66 +930,64 @@ func relayFlushResponses(clientConn net.Conn, frontend *pgproto3.Frontend, expec
 	return false, nil
 }
 
-func relayUntilReady(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend) ([]byte, bool, bool, byte, error) {
+func relayUntilReady(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend) ([]byte, bool, bool, bool, byte, error) {
 	var wire []byte
 	hadErr := false
 	hadCopy := false
-	var copyDone chan struct{}
-	waitCopy := func() {
-		if copyDone != nil {
-			<-copyDone
-			copyDone = nil
+	cacheOverflow := false
+	var copyDone, copyStop chan struct{}
+	stopCopy := func(abort bool) {
+		if copyDone == nil {
+			return
 		}
+		if abort {
+			close(copyStop)
+			copyDone = nil
+			copyStop = nil
+			return
+		}
+		select {
+		case <-copyDone:
+		case <-time.After(100 * time.Millisecond):
+			close(copyStop)
+		}
+		copyDone = nil
+		copyStop = nil
 	}
-	defer waitCopy()
+	defer func() { stopCopy(hadErr) }()
 
 	for {
 		msg, err := frontend.Receive()
 		if err != nil {
-			return wire, hadErr, hadCopy, 0, err
+			return wire, hadErr, hadCopy, cacheOverflow, 0, err
 		}
 		encoded, err := msg.Encode(nil)
 		if err != nil {
-			return wire, hadErr, hadCopy, 0, err
+			return wire, hadErr, hadCopy, cacheOverflow, 0, err
 		}
 		if _, err := clientConn.Write(encoded); err != nil {
-			return wire, hadErr, hadCopy, 0, err
+			return wire, hadErr, hadCopy, cacheOverflow, 0, err
 		}
-		if !hadCopy && len(wire)+len(encoded) <= maxCachedResponseBytes {
-			wire = append(wire, encoded...)
+		if !hadCopy && !cacheOverflow {
+			if len(wire)+len(encoded) > maxCachedResponseBytes {
+				cacheOverflow = true
+				wire = nil
+			} else {
+				wire = append(wire, encoded...)
+			}
 		}
 		switch msg.(type) {
 		case *pgproto3.ErrorResponse:
 			hadErr = true
 		case *pgproto3.CopyInResponse, *pgproto3.CopyBothResponse:
 			hadCopy = true
+			wire = nil
 			if copyDone == nil && backend != nil {
-				ch := make(chan struct{})
-				copyDone = ch
-				go func() {
-					defer close(ch)
-					for {
-						cMsg, cErr := backend.Receive()
-						if cErr != nil {
-							return
-						}
-						raw, encErr := cMsg.Encode(nil)
-						if encErr != nil {
-							return
-						}
-						if _, wErr := upConn.Write(raw); wErr != nil {
-							return
-						}
-						switch cMsg.(type) {
-						case *pgproto3.CopyDone, *pgproto3.CopyFail, *pgproto3.Terminate:
-							return
-						}
-					}
-				}()
+				copyDone, copyStop = startCopyRelay(upConn, backend)
 			}
 		case *pgproto3.ReadyForQuery:
 			rfq := msg.(*pgproto3.ReadyForQuery)
-			return wire, hadErr, hadCopy, rfq.TxStatus, nil
+			return wire, hadErr, hadCopy, cacheOverflow, rfq.TxStatus, nil
 		}
 	}
 }

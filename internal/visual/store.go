@@ -224,7 +224,10 @@ func (s *Store) BuildReport() *RunReport {
 		if frames[i].Flow != frames[j].Flow {
 			return frames[i].Flow < frames[j].Flow
 		}
-		return frames[i].State < frames[j].State
+		if frames[i].State != frames[j].State {
+			return frames[i].State < frames[j].State
+		}
+		return frames[i].Actor < frames[j].Actor
 	})
 	sort.Slice(videos, func(i, j int) bool {
 		if videos[i].Flow != videos[j].Flow {

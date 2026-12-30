@@ -44,6 +44,18 @@ func main() {
 	if strings.TrimSpace(cfg.Listen) == "" {
 		cfg.Listen = "127.0.0.1:0"
 	}
+	if err := validateLoopbackAddr("listen", cfg.Listen); err != nil {
+		emitError(err)
+		os.Exit(1)
+	}
+	if strings.TrimSpace(cfg.Upstream) == "" {
+		emitError(fmt.Errorf("upstream address is required"))
+		os.Exit(1)
+	}
+	if err := validateLoopbackAddr("upstream", cfg.Upstream); err != nil {
+		emitError(err)
+		os.Exit(1)
+	}
 	ttl := 60 * time.Second
 	if strings.TrimSpace(cfg.ReadCacheTTL) != "" {
 		parsed, err := time.ParseDuration(cfg.ReadCacheTTL)
@@ -142,6 +154,17 @@ func main() {
 	defer cancel()
 	_ = ctrlSrv.Shutdown(shutCtx)
 	_ = pgLn.Close()
+}
+
+func validateLoopbackAddr(field, addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid %s address %q: %w", field, addr, err)
+	}
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return fmt.Errorf("Law #1 violation: %s host %q must be loopback (127.0.0.1, localhost, or ::1)", field, host)
+	}
+	return nil
 }
 
 func emitError(err error) {

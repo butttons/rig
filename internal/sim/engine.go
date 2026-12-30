@@ -67,6 +67,7 @@ const (
 
 var (
 	reNamespace       = regexp.MustCompile(`^[a-zA-Z0-9._:/-]+$`)
+	rePackIdent       = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]*$`)
 	reSQLIdent        = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	reOrderBy         = regexp.MustCompile(`(?i)^[a-z_][a-z0-9_]*(\s+(asc|desc))?(\s*,\s*[a-z_][a-z0-9_]*(\s+(asc|desc))?)*$`)
 	reQueryTemplate   = regexp.MustCompile(`^\{\{\s*query\.([a-zA-Z0-9_.-]+)\s*\}\}$`)
@@ -251,6 +252,9 @@ func sqlTableName(packName, tableName string) string {
 }
 
 func (e *Engine) registerPackLocked(p *config.Pack) error {
+	if !rePackIdent.MatchString(p.Name) {
+		return fmt.Errorf("invalid pack name %q (must match ^[a-zA-Z][a-zA-Z0-9_-]*$)", p.Name)
+	}
 	if _, exists := e.packs[p.Name]; exists {
 		return fmt.Errorf("duplicate pack %q", p.Name)
 	}
@@ -1434,6 +1438,9 @@ func isMaxBytesError(err error) bool {
 
 func buildWhereStrict(where map[string]string, colTypes map[string]string, ctx *EvalContext, requireAll bool) ([]string, []any, error) {
 	if len(where) == 0 {
+		if requireAll {
+			return nil, nil, simHTTPError{status: http.StatusBadRequest, msg: "unscoped mutation requires where filter"}
+		}
 		return nil, nil, nil
 	}
 	keys := make([]string, 0, len(where))

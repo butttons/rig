@@ -12,7 +12,11 @@ import (
 
 func TestManagerLifecycleAndStepInvocation(t *testing.T) {
 	tmp := t.TempDir()
-	binPath := filepath.Join(tmp, "rig-ext-pgproxy")
+	extDir := filepath.Join(tmp, "rig", "extensions")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatalf("mkdir extensions: %v", err)
+	}
+	binPath := filepath.Join(extDir, "rig-ext-pgproxy")
 
 	// Build the real reference extension binary.
 	build := exec.Command("go", "build", "-o", binPath, "../../cmd/rig-ext-pgproxy")
@@ -25,7 +29,7 @@ func TestManagerLifecycleAndStepInvocation(t *testing.T) {
 
 	mgr, err := StartAll(ctx, tmp, map[string]config.ExtensionConfig{
 		"pgproxy": {
-			Command: binPath,
+			Command: "rig-ext-pgproxy",
 			Config: map[string]any{
 				"listen":   "127.0.0.1:0",
 				"upstream": "127.0.0.1:59999",
@@ -63,8 +67,23 @@ func TestManagerLifecycleAndStepInvocation(t *testing.T) {
 	}
 }
 
-func TestDiscoverBinaryRejectsTraversal(t *testing.T) {
-	if _, err := discoverBinary(os.TempDir(), "bad", "../evil"); err == nil {
+func TestDiscoverBinarySecurity(t *testing.T) {
+	tmp := t.TempDir()
+	extDir := filepath.Join(tmp, "rig", "extensions")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := discoverBinary(tmp, "bad", "../evil"); err == nil {
 		t.Fatalf("expected traversal error")
+	}
+	if _, err := discoverBinary(tmp, "bad", "/bin/sh"); err == nil {
+		t.Fatalf("expected absolute path error")
+	}
+	linkPath := filepath.Join(extDir, "rig-ext-sym")
+	if err := os.Symlink("/bin/sh", linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := discoverBinary(tmp, "sym", "rig-ext-sym"); err == nil {
+		t.Fatalf("expected symlink error")
 	}
 }

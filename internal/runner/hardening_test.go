@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -45,5 +46,32 @@ func TestCheckExpectDeterministicOrder(t *testing.T) {
 	err := checkExpect(exp, 200, hdrs, []byte("{}"))
 	if err == nil || !strings.Contains(err.Error(), "A-Hdr") {
 		t.Fatalf("expected deterministic first missing header A-Hdr, got %v", err)
+	}
+}
+
+func TestRunnerExtraSecretsAndMCPInvalidJSON(t *testing.T) {
+	cfg := &config.Config{
+		Sim: &config.SimConfig{Secrets: map[string]string{"stripe": "whsec_SIM_SECRET_999"}},
+		Actors: map[string]config.ActorConfig{
+			"bob": {Vars: map[string]string{"api_key": "k_VAR_SECRET_888"}},
+		},
+	}
+	secrets := collectSecrets(cfg)
+	msg := redactSecrets(`err whsec_SIM_SECRET_999 k_VAR_SECRET_888 {"access_token":"jwt_123"}`, secrets)
+	for _, leaked := range []string{"whsec_SIM_SECRET_999", "k_VAR_SECRET_888", "jwt_123"} {
+		if strings.Contains(msg, leaked) {
+			t.Fatalf("secret leaked in redacted msg: %q", msg)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{not-json"))
+	}))
+	defer srv.Close()
+	cfg.Surfaces = map[string]config.SurfaceConfig{"mcp": {Kind: "mcp", BaseURL: srv.URL}}
+	allowed, _, _, err := callMCP(context.Background(), cfg, srv.Client(), "bob", cfg.Actors["bob"], "mcp", "tool", nil)
+	if allowed || err == nil {
+		t.Fatalf("expected allowed=false and error on invalid MCP JSON, got allowed=%v err=%v", allowed, err)
 	}
 }

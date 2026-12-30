@@ -116,4 +116,7 @@ func TestCLIHelpAndUnmatchedFilters(t *testing.T) {
 	if code := runCLI([]string{"run", "--flow", "does-not-exist"}); code == 0 {
 		t.Fatalf("expected non-zero exit when --flow matches 0 cases")
 	}
+	if code := runCLI([]string{"run", "--config", "/tmp/rig-definitely-missing-config-xyz.jsonc"}); code == 0 {
+		t.Fatalf("expected non-zero exit when explicit --config does not exist")
+	}
 }

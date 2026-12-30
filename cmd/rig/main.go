@@ -169,6 +169,30 @@ func loadConfigOrDefault(path string) (*config.Config, bool, error) {
 	return cfg, true, nil
 }
 
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+func loadConfigForCLI(fs *flag.FlagSet, path string) (*config.Config, bool, error) {
+	if flagWasSet(fs, "config") {
+		if _, err := os.Stat(path); err != nil {
+			return nil, false, err
+		}
+		cfg, err := config.LoadConfig(path)
+		if err != nil {
+			return nil, true, err
+		}
+		return cfg, true, nil
+	}
+	return loadConfigOrDefault(path)
+}
+
 func cmdValidate(args []string) int {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
@@ -187,7 +211,7 @@ func cmdValidate(args []string) int {
 			Hint:    "keep a single canonical rig.jsonc at repo root and remove the duplicate",
 		})
 	}
-	cfg, hasCfg, err := loadConfigOrDefault(*cfgPath)
+	cfg, hasCfg, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		allErrs = append(allErrs, config.ValidationError{
 			File:    *cfgPath,
@@ -291,7 +315,7 @@ func cmdDoctor(args []string) int {
 		checks = append(checks, check{Name: "split_brain", Status: "warn", Detail: "both ./rig.jsonc and ./rig/rig.jsonc exist; remove the duplicate to avoid drift"})
 	}
 
-	cfg, hasCfg, err := loadConfigOrDefault(*cfgPath)
+	cfg, hasCfg, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		allOK = false
 		checks = append(checks, check{Name: "config", Status: "fail", Detail: err.Error()})
@@ -545,7 +569,7 @@ func cmdUp(args []string) int {
 		return handleFlagErr(err, "rig up [--config rig.jsonc]")
 	}
 
-	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
 	}
@@ -655,7 +679,7 @@ func cmdRun(args []string) int {
 		recordVal = strings.TrimSpace(os.Getenv("RIG_RECORD"))
 	}
 
-	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
 	}
@@ -715,7 +739,8 @@ func cmdRun(args []string) int {
 		runOpts.Sim = eng
 	}
 
-	runCtx := context.Background()
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	extMgr, err := ext.StartAll(runCtx, filepath.Dir(*cfgPath), cfg.Extensions)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "check extensions configuration in rig.jsonc", "rig validate")
@@ -938,7 +963,7 @@ func cmdProbe(args []string) int {
 		return printCLIError(os.Stderr, "--live cannot be combined with --offline or --spec", "pass one of --offline (default), --spec, or --live", "rig probe --offline", "rig probe --spec", "rig probe --live")
 	}
 
-	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect config errors", "rig validate")
 	}
@@ -948,7 +973,9 @@ func cmdProbe(args []string) int {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect pack errors", "rig validate")
 	}
 
-	rep, err := probe.Run(context.Background(), probe.Options{
+	probeCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rep, err := probe.Run(probeCtx, probe.Options{
 		Config:  cfg,
 		Packs:   loadedPacks,
 		Live:    *live,

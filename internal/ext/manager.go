@@ -157,40 +157,33 @@ func (m *Manager) startOne(ctx context.Context, baseDir, name string, ec config.
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		killProcessGroup(cmd)
-		_ = cmd.Wait()
+		killProcessGroupAndWait(cmd)
 		return ctx.Err()
 	case <-timer.C:
-		killProcessGroup(cmd)
-		_ = cmd.Wait()
+		killProcessGroupAndWait(cmd)
 		return fmt.Errorf("extension %q timed out after %s waiting for ready line", name, startupTimeout)
 	case res := <-readyCh:
 		if res.err != nil {
-			killProcessGroup(cmd)
-			_ = cmd.Wait()
+			killProcessGroupAndWait(cmd)
 			return fmt.Errorf("extension %q: %w", name, res.err)
 		}
 		ready = res.info
 	}
 
 	if ready.Status != "ready" {
-		killProcessGroup(cmd)
-		_ = cmd.Wait()
+		killProcessGroupAndWait(cmd)
 		return fmt.Errorf("extension %q failed to start: status=%q error=%q", name, ready.Status, ready.Error)
 	}
 	if err := validateLoopbackAddr("listen", ready.Listen); err != nil {
-		killProcessGroup(cmd)
-		_ = cmd.Wait()
+		killProcessGroupAndWait(cmd)
 		return fmt.Errorf("extension %q: %w", name, err)
 	}
 	if err := validateLoopbackURL("url", ready.URL); err != nil {
-		killProcessGroup(cmd)
-		_ = cmd.Wait()
+		killProcessGroupAndWait(cmd)
 		return fmt.Errorf("extension %q: %w", name, err)
 	}
 	if err := validateLoopbackURL("control_url", ready.ControlURL); err != nil {
-		killProcessGroup(cmd)
-		_ = cmd.Wait()
+		killProcessGroupAndWait(cmd)
 		return fmt.Errorf("extension %q: %w", name, err)
 	}
 
@@ -296,8 +289,7 @@ func (m *Manager) Close() error {
 		if rx == nil || rx.cmd == nil || rx.cmd.Process == nil {
 			continue
 		}
-		killProcessGroup(rx.cmd)
-		_ = rx.cmd.Wait()
+		killProcessGroupAndWait(rx.cmd)
 	}
 	return nil
 }
@@ -310,20 +302,38 @@ func discoverBinary(baseDir, name, command string) (string, error) {
 	if strings.Contains(cmdName, "..") {
 		return "", fmt.Errorf("extension command %q must not contain path traversal '..'", cmdName)
 	}
+	if filepath.IsAbs(cmdName) {
+		return "", fmt.Errorf("extension command %q must not be an absolute path; place binary in rig/extensions/ or PATH", cmdName)
+	}
 
-	if baseDir != "" && !filepath.IsAbs(cmdName) {
-		cand := filepath.Join(baseDir, "rig", "extensions", cmdName)
-		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
-			return cand, nil
+	if baseDir != "" {
+		extDir := filepath.Join(baseDir, "rig", "extensions")
+		cand := filepath.Join(extDir, cmdName)
+		if info, err := os.Lstat(cand); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("refusing to execute symlinked extension binary %q", cand)
+			}
+			realExtDir, err1 := filepath.EvalSymlinks(extDir)
+			realCand, err2 := filepath.EvalSymlinks(cand)
+			if err1 != nil || err2 != nil {
+				return "", fmt.Errorf("resolve extension binary %q failed", cand)
+			}
+			rel, err := filepath.Rel(realExtDir, realCand)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return "", fmt.Errorf("extension binary %q escapes rig/extensions/", cand)
+			}
+			if info.Mode().IsRegular() && info.Mode()&0111 != 0 {
+				return realCand, nil
+			}
 		}
 	}
-	if filepath.IsAbs(cmdName) {
-		if info, err := os.Stat(cmdName); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
-			return cmdName, nil
-		}
-		return "", fmt.Errorf("extension binary %q not found or not executable", cmdName)
+	if strings.ContainsRune(cmdName, filepath.Separator) {
+		return "", fmt.Errorf("extension binary %q not found in rig/extensions/", cmdName)
 	}
 	if p, err := exec.LookPath(cmdName); err == nil {
+		if info, statErr := os.Lstat(p); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to execute symlinked extension binary %q from PATH", p)
+		}
 		return p, nil
 	}
 	return "", fmt.Errorf("extension binary %q not found in rig/extensions/ or PATH", cmdName)
@@ -361,17 +371,25 @@ func isLoopbackHost(host string) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
-func killProcessGroup(cmd *exec.Cmd) {
+func killProcessGroupAndWait(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	pgid := cmd.Process.Pid
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	done := make(chan struct{})
+
+	waitDone := make(chan struct{})
 	go func() {
-		defer close(done)
-		time.Sleep(150 * time.Millisecond)
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		defer close(waitDone)
+		_ = cmd.Wait()
 	}()
-	// Best effort non-blocking wait happens in Close/error path.
+
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-waitDone:
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-waitDone
+	}
 }

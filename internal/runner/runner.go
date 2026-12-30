@@ -1334,10 +1334,11 @@ func callMCP(ctx context.Context, cfg *config.Config, client *http.Client, actor
 			IsError bool `json:"isError"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(respBody, &rpcResp); err == nil {
-		if rpcResp.Error != nil || rpcResp.Result.IsError {
-			return false, resp.StatusCode, respBody, nil
-		}
+	if err := json.Unmarshal(respBody, &rpcResp); err != nil {
+		return false, resp.StatusCode, respBody, fmt.Errorf("invalid MCP JSON-RPC response: %w", err)
+	}
+	if rpcResp.Error != nil || rpcResp.Result.IsError {
+		return false, resp.StatusCode, respBody, nil
 	}
 	return true, resp.StatusCode, respBody, nil
 }
@@ -1624,6 +1625,8 @@ func annotateConnRefused(surface string, err error) error {
 	return err
 }
 
+var reJSONSecretField = regexp.MustCompile(`(?i)"(access_token|refresh_token|api_key|secret|password|client_secret|id_token)"\s*:\s*"[^"]*"`)
+
 func collectSecrets(cfg *config.Config) []string {
 	if cfg == nil {
 		return nil
@@ -1639,10 +1642,26 @@ func collectSecrets(cfg *config.Config) []string {
 		lk := strings.ToLower(k)
 		return lk == "authorization" || lk == "cookie" || lk == "x-api-key" || lk == "x-auth-token"
 	}
+	sensitiveVar := func(k string) bool {
+		lk := strings.ToLower(k)
+		return strings.Contains(lk, "token") || strings.Contains(lk, "secret") ||
+			strings.Contains(lk, "key") || strings.Contains(lk, "password") ||
+			strings.Contains(lk, "cookie") || strings.Contains(lk, "auth")
+	}
+	if cfg.Sim != nil {
+		for _, v := range cfg.Sim.Secrets {
+			add(v)
+		}
+	}
 	for _, a := range cfg.Actors {
 		add(a.Token)
 		for k, v := range a.Headers {
 			if sensitive(k) {
+				add(v)
+			}
+		}
+		for k, v := range a.Vars {
+			if sensitiveVar(k) {
 				add(v)
 			}
 		}
@@ -1668,7 +1687,7 @@ func redactSecrets(msg string, secrets []string) string {
 			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
 		}
 	}
-	return msg
+	return reJSONSecretField.ReplaceAllString(msg, `"$1":"[REDACTED]"`)
 }
 
 func moteOptsFromConfig(mc *config.MoteConfig) mote.Options {

@@ -105,6 +105,12 @@ func TestHardeningConfigAndJSONSchema(t *testing.T) {
 	if !SchemaAllowsNull(map[string]any{"allOf": []any{map[string]any{"type": "null"}}}) {
 		t.Fatalf("expected SchemaAllowsNull true for allOf containing null")
 	}
+
+	// ext.<name>.<verb> flow step validation
+	extFlow := &Flow{ID: "ext.test", Steps: []StepSpec{{Kind: "ext.pgproxy.stats"}}}
+	if errs := ValidateFlow("ext.flow.jsonc", extFlow, nil); len(errs) != 0 {
+		t.Fatalf("expected valid ext step, got %v", errs)
+	}
 }
 
 func TestValidateFlowErrors(t *testing.T) {
