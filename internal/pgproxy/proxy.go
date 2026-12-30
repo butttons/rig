@@ -77,6 +77,7 @@ type Proxy struct {
 	ln      net.Listener
 	connsMu sync.Mutex
 	conns   map[net.Conn]struct{}
+	connSeq atomic.Uint64
 }
 
 // New creates a new Proxy with sensible defaults.
@@ -226,21 +227,58 @@ func connIdentityKey(startup *pgproto3.StartupMessage) string {
 	return b.String()
 }
 
+func stripLeadingSQLComments(sql string) string {
+	s := strings.TrimSpace(sql)
+	for len(s) > 0 {
+		if strings.HasPrefix(s, "--") {
+			if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+				s = strings.TrimSpace(s[nl+1:])
+				continue
+			}
+			return ""
+		}
+		if strings.HasPrefix(s, "/*") {
+			if end := strings.Index(s[2:], "*/"); end >= 0 {
+				s = strings.TrimSpace(s[end+4:])
+				continue
+			}
+			return ""
+		}
+		break
+	}
+	return s
+}
+
 func isSessionMutatingQuery(sql string) bool {
-	trimmed := strings.TrimSpace(sql)
-	if trimmed == "" {
+	s := stripLeadingSQLComments(sql)
+	if s == "" {
 		return false
 	}
-	upper := strings.ToUpper(trimmed)
-	for _, kw := range []string{"SET ", "SET\t", "RESET ", "RESET;", "DISCARD ", "BEGIN", "START TRANSACTION"} {
-		if strings.HasPrefix(upper, kw) {
+	upper := strings.ToUpper(s)
+	if strings.Contains(upper, "SET_CONFIG(") {
+		return true
+	}
+	fields := strings.Fields(upper)
+	if len(fields) == 0 {
+		return false
+	}
+	first := strings.TrimRight(fields[0], ";")
+	switch first {
+	case "SET", "RESET", "DISCARD", "BEGIN":
+		return true
+	case "START":
+		if len(fields) > 1 && strings.TrimRight(fields[1], ";") == "TRANSACTION" {
 			return true
 		}
 	}
-	if upper == "RESET" || upper == "SET" || upper == "DISCARD" {
-		return true
-	}
 	return false
+}
+
+func scopedConnKey(baseConnKey string, connID, sessionEpoch uint64) string {
+	if sessionEpoch == 0 {
+		return baseConnKey
+	}
+	return fmt.Sprintf("%s:c%d:e%d", baseConnKey, connID, sessionEpoch)
 }
 
 // Addr returns the listener address if serving.
@@ -361,6 +399,7 @@ func (p *Proxy) handleConn(ctx context.Context, clientConn net.Conn) {
 ready:
 	_ = clientConn.SetDeadline(time.Time{})
 	_ = upConn.SetDeadline(time.Time{})
+	connID := p.connSeq.Add(1)
 	baseConnKey := hashString(connIdentityKey(startup))
 	var sessionEpoch uint64
 	prepared := make(map[string]string)
@@ -383,7 +422,7 @@ ready:
 			return
 
 		case *pgproto3.Query:
-			if err := p.handleSimpleQuery(clientConn, upConn, backend, frontend, baseConnKey, &sessionEpoch, m, &txStatus); err != nil {
+			if err := p.handleSimpleQuery(clientConn, upConn, backend, frontend, baseConnKey, connID, &sessionEpoch, m, &txStatus); err != nil {
 				return
 			}
 
@@ -416,7 +455,7 @@ ready:
 
 		case *pgproto3.Sync:
 			extBatch = append(extBatch, &pgproto3.Sync{})
-			if err := p.handleExtendedBatch(clientConn, upConn, backend, frontend, baseConnKey, &sessionEpoch, extBatch, prepared, upstreamParsed, portals, &txStatus, &inExtendedError); err != nil {
+			if err := p.handleExtendedBatch(clientConn, upConn, backend, frontend, baseConnKey, connID, &sessionEpoch, extBatch, prepared, upstreamParsed, portals, &txStatus, &inExtendedError); err != nil {
 				return
 			}
 			extBatch = extBatch[:0]
@@ -449,7 +488,7 @@ const (
 	expectExecuteDone
 )
 
-func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend, baseConnKey string, sessionEpoch *uint64, q *pgproto3.Query, txStatus *byte) error {
+func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend, baseConnKey string, connID uint64, sessionEpoch *uint64, q *pgproto3.Query, txStatus *byte) error {
 	sql := q.String
 	if isSessionMutatingQuery(sql) {
 		*sessionEpoch++
@@ -465,7 +504,7 @@ func (p *Proxy) handleSimpleQuery(clientConn, upConn net.Conn, backend *pgproto3
 	cacheable := IsCacheableSelect(sql, p.opts.FreshMarker) && *txStatus == 'I'
 	cacheKey := ""
 	if cacheable {
-		cacheKey = fmt.Sprintf("simple:%s:%d:%s", baseConnKey, *sessionEpoch, hashString(strings.TrimSpace(sql)))
+		cacheKey = fmt.Sprintf("simple:%s:%s", scopedConnKey(baseConnKey, connID, *sessionEpoch), hashString(strings.TrimSpace(sql)))
 		if wire, ok := p.lookupCache(cacheKey); ok {
 			_, err := clientConn.Write(wire)
 			return err
@@ -585,6 +624,7 @@ func (p *Proxy) handleExtendedBatch(
 	backend *pgproto3.Backend,
 	frontend *pgproto3.Frontend,
 	baseConnKey string,
+	connID uint64,
 	sessionEpoch *uint64,
 	batch []pgproto3.FrontendMessage,
 	prepared map[string]string,
@@ -623,11 +663,16 @@ func (p *Proxy) handleExtendedBatch(
 	var execParamKey string
 	var shapeParts []string
 	needsUpstreamParse := false
+	hasUnnamedParse := false
+	usesUnnamedBind := false
 
 	for _, raw := range batch {
 		switch m := raw.(type) {
 		case *pgproto3.Parse:
 			prepared[m.Name] = m.Query
+			if m.Name == "" {
+				hasUnnamedParse = true
+			}
 			shapeParts = append(shapeParts, fmt.Sprintf("P:%s:%v", m.Name, m.ParameterOIDs))
 			if m.Name != "" {
 				if prev, synced := upstreamParsed[m.Name]; !synced || prev != m.Query {
@@ -639,6 +684,9 @@ func (p *Proxy) handleExtendedBatch(
 			}
 
 		case *pgproto3.Bind:
+			if m.PreparedStatement == "" && !hasUnnamedParse {
+				usesUnnamedBind = true
+			}
 			sql := prepared[m.PreparedStatement]
 			pk := hashBind(m)
 			portals[m.DestinationPortal] = portalInfo{
@@ -697,7 +745,7 @@ func (p *Proxy) handleExtendedBatch(
 	canLookupCache := cacheable && !needsUpstreamParse
 	cacheKey := ""
 	if cacheable {
-		cacheKey = fmt.Sprintf("ext:%s:%d:%s", baseConnKey, *sessionEpoch, hashString(strings.Join(shapeParts, "|")+"\x00"+strings.TrimSpace(execSQL)+"\x00"+execParamKey))
+		cacheKey = fmt.Sprintf("ext:%s:%s", scopedConnKey(baseConnKey, connID, *sessionEpoch), hashString(strings.Join(shapeParts, "|")+"\x00"+strings.TrimSpace(execSQL)+"\x00"+execParamKey))
 		if canLookupCache {
 			if wire, ok := p.lookupCache(cacheKey); ok {
 				_, err := clientConn.Write(wire)
@@ -707,8 +755,21 @@ func (p *Proxy) handleExtendedBatch(
 		p.misses.Add(1)
 	}
 
-	// Forward full batch to upstream.
+	// If a standalone Bind references "" and upstreamParsed[""] drifted from prepared[""]
+	// (e.g. due to a prior cached Parse("")), sync unnamed statement upstream first.
 	var outBuf []byte
+	syncedUnnamed := false
+	if usesUnnamedBind && prepared[""] != "" && prepared[""] != upstreamParsed[""] {
+		syncParse := &pgproto3.Parse{Name: "", Query: prepared[""]}
+		var err error
+		outBuf, err = syncParse.Encode(outBuf)
+		if err != nil {
+			return err
+		}
+		syncedUnnamed = true
+	}
+
+	// Forward full batch to upstream.
 	for _, m := range batch {
 		var err error
 		outBuf, err = m.Encode(outBuf)
@@ -723,6 +784,11 @@ func (p *Proxy) handleExtendedBatch(
 	wire, hadErr, hadCopy, overflow, readyTx, err := relayUntilReady(clientConn, upConn, backend, frontend)
 	if err != nil {
 		return err
+	}
+	if syncedUnnamed {
+		// Consume the extra ParseComplete synthesized for our prepended Parse("", ...)
+		// is already included in wire; keep upstreamParsed[""] in sync.
+		upstreamParsed[""] = prepared[""]
 	}
 	if readyTx != 0 {
 		*txStatus = readyTx
@@ -857,19 +923,25 @@ func startCopyRelay(upConn net.Conn, backend *pgproto3.Backend) (chan struct{}, 
 
 func relayFlushResponses(clientConn, upConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend, expected []flushExpect) (bool, error) {
 	var copyDone, copyStop chan struct{}
-	stopCopy := func(abort bool) {
+	waitCopyAbort := func() error {
 		if copyDone == nil {
-			return
+			return nil
 		}
-		if abort {
+		select {
+		case <-copyDone:
+			copyDone = nil
+			copyStop = nil
+			return nil
+		default:
 			close(copyStop)
-			return
+			_ = clientConn.SetReadDeadline(time.Now())
+			<-copyDone
+			copyDone = nil
+			copyStop = nil
+			return fmt.Errorf("copy relay aborted before completion")
 		}
-		<-copyDone
-		copyDone = nil
-		copyStop = nil
 	}
-	defer func() { stopCopy(true) }()
+	defer func() { _ = waitCopyAbort() }()
 
 	idx := 0
 	for idx < len(expected) {
@@ -936,36 +1008,38 @@ func relayUntilReady(clientConn, upConn net.Conn, backend *pgproto3.Backend, fro
 	hadCopy := false
 	cacheOverflow := false
 	var copyDone, copyStop chan struct{}
-	stopCopy := func(abort bool) {
+	waitCopyClean := func() error {
 		if copyDone == nil {
-			return
-		}
-		if abort {
-			close(copyStop)
-			copyDone = nil
-			copyStop = nil
-			return
+			return nil
 		}
 		select {
 		case <-copyDone:
+			copyDone = nil
+			copyStop = nil
+			return nil
 		case <-time.After(100 * time.Millisecond):
 			close(copyStop)
+			_ = clientConn.SetReadDeadline(time.Now())
+			<-copyDone
+			copyDone = nil
+			copyStop = nil
+			return fmt.Errorf("copy relay aborted before completion")
 		}
-		copyDone = nil
-		copyStop = nil
 	}
-	defer func() { stopCopy(hadErr) }()
 
 	for {
 		msg, err := frontend.Receive()
 		if err != nil {
+			_ = waitCopyClean()
 			return wire, hadErr, hadCopy, cacheOverflow, 0, err
 		}
 		encoded, err := msg.Encode(nil)
 		if err != nil {
+			_ = waitCopyClean()
 			return wire, hadErr, hadCopy, cacheOverflow, 0, err
 		}
 		if _, err := clientConn.Write(encoded); err != nil {
+			_ = waitCopyClean()
 			return wire, hadErr, hadCopy, cacheOverflow, 0, err
 		}
 		if !hadCopy && !cacheOverflow {
@@ -987,6 +1061,9 @@ func relayUntilReady(clientConn, upConn net.Conn, backend *pgproto3.Backend, fro
 			}
 		case *pgproto3.ReadyForQuery:
 			rfq := msg.(*pgproto3.ReadyForQuery)
+			if copyErr := waitCopyClean(); copyErr != nil {
+				return wire, hadErr, hadCopy, cacheOverflow, rfq.TxStatus, copyErr
+			}
 			return wire, hadErr, hadCopy, cacheOverflow, rfq.TxStatus, nil
 		}
 	}

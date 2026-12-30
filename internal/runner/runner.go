@@ -1625,7 +1625,7 @@ func annotateConnRefused(surface string, err error) error {
 	return err
 }
 
-var reJSONSecretField = regexp.MustCompile(`(?i)"(access_token|refresh_token|api_key|secret|password|client_secret|id_token)"\s*:\s*"[^"]*"`)
+var reJSONSecretField = regexp.MustCompile(`(?i)"([^"]*(?:token|secret|password|passwd|api_?key|credential|authorization|cookie|jwt|session)[^"]*)"\s*:\s*"([^"]+)"`)
 
 func collectSecrets(cfg *config.Config) []string {
 	if cfg == nil {
@@ -1638,15 +1638,25 @@ func collectSecrets(cfg *config.Config) []string {
 			seen[s] = true
 		}
 	}
-	sensitive := func(k string) bool {
+	addHeader := func(k, v string) {
 		lk := strings.ToLower(k)
-		return lk == "authorization" || lk == "cookie" || lk == "x-api-key" || lk == "x-auth-token"
+		if lk != "authorization" && lk != "proxy-authorization" && lk != "cookie" && lk != "x-api-key" && lk != "x-auth-token" {
+			return
+		}
+		add(v)
+		if lk == "authorization" || lk == "proxy-authorization" {
+			if parts := strings.Fields(v); len(parts) >= 2 {
+				add(parts[1])
+			}
+		}
 	}
 	sensitiveVar := func(k string) bool {
 		lk := strings.ToLower(k)
 		return strings.Contains(lk, "token") || strings.Contains(lk, "secret") ||
 			strings.Contains(lk, "key") || strings.Contains(lk, "password") ||
-			strings.Contains(lk, "cookie") || strings.Contains(lk, "auth")
+			strings.Contains(lk, "cookie") || strings.Contains(lk, "auth") ||
+			strings.Contains(lk, "credential") || strings.Contains(lk, "session") ||
+			strings.Contains(lk, "jwt")
 	}
 	if cfg.Sim != nil {
 		for _, v := range cfg.Sim.Secrets {
@@ -1656,9 +1666,7 @@ func collectSecrets(cfg *config.Config) []string {
 	for _, a := range cfg.Actors {
 		add(a.Token)
 		for k, v := range a.Headers {
-			if sensitive(k) {
-				add(v)
-			}
+			addHeader(k, v)
 		}
 		for k, v := range a.Vars {
 			if sensitiveVar(k) {
@@ -1668,9 +1676,7 @@ func collectSecrets(cfg *config.Config) []string {
 	}
 	for _, s := range cfg.Surfaces {
 		for k, v := range s.Headers {
-			if sensitive(k) {
-				add(v)
-			}
+			addHeader(k, v)
 		}
 	}
 	out := make([]string, 0, len(seen))

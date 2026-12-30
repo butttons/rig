@@ -53,12 +53,15 @@ func TestRunnerExtraSecretsAndMCPInvalidJSON(t *testing.T) {
 	cfg := &config.Config{
 		Sim: &config.SimConfig{Secrets: map[string]string{"stripe": "whsec_SIM_SECRET_999"}},
 		Actors: map[string]config.ActorConfig{
-			"bob": {Vars: map[string]string{"api_key": "k_VAR_SECRET_888"}},
+			"bob": {
+				Headers: map[string]string{"Authorization": "Bearer BARE_BEARER_777"},
+				Vars:    map[string]string{"api_key": "k_VAR_SECRET_888", "session_jwt": "s_JWT_666"},
+			},
 		},
 	}
 	secrets := collectSecrets(cfg)
-	msg := redactSecrets(`err whsec_SIM_SECRET_999 k_VAR_SECRET_888 {"access_token":"jwt_123"}`, secrets)
-	for _, leaked := range []string{"whsec_SIM_SECRET_999", "k_VAR_SECRET_888", "jwt_123"} {
+	msg := redactSecrets(`err whsec_SIM_SECRET_999 k_VAR_SECRET_888 s_JWT_666 BARE_BEARER_777 {"token":"tok_abc"} {"access_token":"jwt_123"}`, secrets)
+	for _, leaked := range []string{"whsec_SIM_SECRET_999", "k_VAR_SECRET_888", "s_JWT_666", "BARE_BEARER_777", "tok_abc", "jwt_123"} {
 		if strings.Contains(msg, leaked) {
 			t.Fatalf("secret leaked in redacted msg: %q", msg)
 		}
