@@ -376,3 +376,67 @@ func TestStoreActorIsolatedActualAndDiffPaths(t *testing.T) {
 		t.Fatalf("expected shared baseline lookup, got %s vs %s", frAdmin.BaselinePath, frGuest.BaselinePath)
 	}
 }
+
+func TestStoreActorBlessAndRematch(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "baselines")
+	outDir := filepath.Join(tmp, "out")
+	store := NewStore(baseDir, outDir)
+
+	img := makeSolidPNG(t, 8, 8, color.NRGBA{R: 20, G: 120, B: 220, A: 255})
+
+	// First run: no baseline yet -> status is "new".
+	fr1, err := store.Record("checkout", "cart", "pro", img, nil, DiffOptions{})
+	if err != nil {
+		t.Fatalf("first Record: %v", err)
+	}
+	if fr1.Status != "new" {
+		t.Fatalf("expected status=new before bless, got %q", fr1.Status)
+	}
+
+	// Bless copies actual (<flow>/<state>--<actor>.png) to baselines.
+	blessed, err := Bless(outDir, baseDir, "")
+	if err != nil || len(blessed) != 1 {
+		t.Fatalf("Bless failed: blessed=%v err=%v", blessed, err)
+	}
+
+	// Second run: same actor MUST match the blessed actor-specific baseline!
+	fr2, err := store.Record("checkout", "cart", "pro", img, nil, DiffOptions{})
+	if err != nil {
+		t.Fatalf("second Record: %v", err)
+	}
+	if fr2.Status != "match" {
+		t.Fatalf("expected status=match after bless for actor=pro, got %q (baseline=%q)", fr2.Status, fr2.BaselinePath)
+	}
+}
+
+func TestFilmstripEmbedByteCapFallsBackToRelativeSrc(t *testing.T) {
+	orig := maxFilmstripEmbedBytes
+	maxFilmstripEmbedBytes = 10 // smaller than any PNG
+	t.Cleanup(func() { maxFilmstripEmbedBytes = orig })
+
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "baselines")
+	outDir := filepath.Join(tmp, "out")
+	store := NewStore(baseDir, outDir)
+
+	img := makeSolidPNG(t, 12, 12, color.NRGBA{R: 255, G: 0, B: 180, A: 255})
+	if _, err := store.Record("home", "banner", "admin", img, nil, DiffOptions{}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	rep := store.BuildReport()
+	if err := store.SaveReport(rep); err != nil {
+		t.Fatalf("SaveReport: %v", err)
+	}
+	htmlBytes, err := os.ReadFile(filepath.Join(outDir, "diff.html"))
+	if err != nil {
+		t.Fatalf("read diff.html: %v", err)
+	}
+	htmlStr := string(htmlBytes)
+	if strings.Contains(htmlStr, "data:image/png;base64,") {
+		t.Fatalf("expected relative src fallback when embed cap is exceeded")
+	}
+	if !strings.Contains(htmlStr, `src="actual/home/banner--admin.png"`) {
+		t.Fatalf("expected relative actual PNG path in diff.html, got:\n%s", htmlStr)
+	}
+}

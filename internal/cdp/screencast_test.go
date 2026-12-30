@@ -36,3 +36,22 @@ func TestScreencastZeroOverheadAndDedup(t *testing.T) {
 		t.Fatalf("expected 3 deduplicated capped frames, got %d", len(p.recordFrames))
 	}
 }
+
+func TestScreencastByteCapEnforced(t *testing.T) {
+	p := &Page{
+		maxRecordFrames: 100,
+		loadCh:          make(chan struct{}, 1),
+		domCh:           make(chan struct{}, 1),
+	}
+	t0 := time.Unix(100, 0)
+	// Seed byte usage right at the cap.
+	p.recordBytes = maxRecordBytes - 2
+	p.appendRecordFrame([]byte{1, 2, 3}, t0)
+	if len(p.recordFrames) != 0 {
+		t.Fatalf("expected frame exceeding maxRecordBytes to be dropped, got %d", len(p.recordFrames))
+	}
+	p.appendRecordFrame([]byte{1, 2}, t0)
+	if len(p.recordFrames) != 1 || p.recordBytes != maxRecordBytes {
+		t.Fatalf("expected exact-fit frame to be accepted, got len=%d bytes=%d", len(p.recordFrames), p.recordBytes)
+	}
+}

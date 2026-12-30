@@ -93,13 +93,15 @@ func NewStore(baselinesDir, outDir string) *Store {
 }
 
 // Record saves actualPNG to .rig/out/actual/<flow>/<state>[--<actor>].png, compares against
-// rig/baselines/<flow>/<state>.png when present, and records the FrameResult.
+// rig/baselines/<flow>/<state>--<actor>.png (when actor is set) falling back to
+// rig/baselines/<flow>/<state>.png, and records the FrameResult.
 func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants []driver.InvariantFailure, opts DiffOptions) (FrameResult, error) {
 	safeFlow := sanitizeSegment(flow)
 	safeState := sanitizeSegment(state)
 	baseRel := filepath.Join(safeFlow, safeState+".png")
 	outRel := baseRel
-	if strings.TrimSpace(actor) != "" {
+	hasActor := strings.TrimSpace(actor) != ""
+	if hasActor {
 		outRel = filepath.Join(safeFlow, safeState+"--"+sanitizeSegment(actor)+".png")
 	}
 
@@ -112,6 +114,22 @@ func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants [
 	}
 
 	baselinePath := filepath.Join(s.BaselinesDir, baseRel)
+	var baseBytes []byte
+	var err error
+	if hasActor {
+		actorBaselinePath := filepath.Join(s.BaselinesDir, outRel)
+		baseBytes, err = os.ReadFile(actorBaselinePath)
+		if err == nil {
+			baselinePath = actorBaselinePath
+		} else if os.IsNotExist(err) {
+			baseBytes, err = os.ReadFile(baselinePath)
+		} else {
+			baselinePath = actorBaselinePath
+		}
+	} else {
+		baseBytes, err = os.ReadFile(baselinePath)
+	}
+
 	fr := FrameResult{
 		Flow:         flow,
 		State:        state,
@@ -121,7 +139,6 @@ func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants [
 		Invariants:   invariants,
 	}
 
-	baseBytes, err := os.ReadFile(baselinePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			fr.Status = "new"

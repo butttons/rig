@@ -30,6 +30,7 @@ var (
 const (
 	maxRecentResponses  = 500
 	maxPageEventEntries = 2000
+	maxRecordBytes      = 64 << 20 // 64 MiB total screencast buffer cap
 
 	freezeAnimationsJS = `(() => {
 		const id = "__rig_freeze";
@@ -95,6 +96,7 @@ type Page struct {
 	recording       atomic.Bool
 	recordMu        sync.Mutex
 	recordFrames    []video.Frame
+	recordBytes     int
 	maxRecordFrames int
 }
 
@@ -124,6 +126,18 @@ func (p *Page) handleEvent(method string, params json.RawMessage) {
 				"sessionId": ackID,
 			}, nil)
 		}()
+		// Check frame-count and byte budget BEFORE base64-decoding incoming frames.
+		estBytes := base64.StdEncoding.DecodedLen(len(ev.Data))
+		p.recordMu.Lock()
+		maxFrames := p.maxRecordFrames
+		if maxFrames <= 0 {
+			maxFrames = video.DefaultMaxFrames
+		}
+		overBudget := len(p.recordFrames) >= maxFrames || p.recordBytes+estBytes > maxRecordBytes
+		p.recordMu.Unlock()
+		if overBudget {
+			return
+		}
 		raw, err := base64.StdEncoding.DecodeString(ev.Data)
 		if err != nil || len(raw) == 0 {
 			return
@@ -378,10 +392,14 @@ func (p *Page) appendRecordFrame(data []byte, ts time.Time) {
 	if len(p.recordFrames) >= max {
 		return
 	}
+	if p.recordBytes+len(data) > maxRecordBytes {
+		return
+	}
 	if n := len(p.recordFrames); n > 0 && bytes.Equal(p.recordFrames[n-1].Data, data) {
 		return
 	}
 	p.recordFrames = append(p.recordFrames, video.Frame{Data: data, Timestamp: ts})
+	p.recordBytes += len(data)
 }
 
 // StartRecording begins async CDP screencast capture off the critical path.
@@ -389,6 +407,7 @@ func (p *Page) appendRecordFrame(data []byte, ts time.Time) {
 func (p *Page) StartRecording(ctx context.Context) error {
 	p.recordMu.Lock()
 	p.recordFrames = nil
+	p.recordBytes = 0
 	p.maxRecordFrames = video.DefaultMaxFrames
 	p.recordMu.Unlock()
 
@@ -416,6 +435,7 @@ func (p *Page) StopRecording(ctx context.Context) ([]video.Frame, error) {
 	p.recordMu.Lock()
 	frames := p.recordFrames
 	p.recordFrames = nil
+	p.recordBytes = 0
 	p.recordMu.Unlock()
 
 	if len(frames) < 2 {
