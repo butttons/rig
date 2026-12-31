@@ -2,6 +2,7 @@
   // Declarative Stripe API simulator pack (customers, subscriptions, checkout, portal, webhooks)
   "name": "stripe",
   "description": "Local Stripe API v1 simulator with customers, subscriptions, checkout sessions, billing portal, and webhook signing.",
+  "hosts": ["api.stripe.com"],
   "tables": [
     {
       "name": "customers",

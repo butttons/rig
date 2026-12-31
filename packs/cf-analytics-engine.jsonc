@@ -2,6 +2,7 @@
   // Declarative Cloudflare Workers Analytics Engine SQL API simulator pack
   "name": "cf-analytics-engine",
   "description": "Local Cloudflare Analytics Engine SQL endpoint simulator returning seeded rows.",
+  "hosts": ["api.cloudflare.com"],
   "tables": [
     {
       "name": "rows",

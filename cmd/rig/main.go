@@ -236,9 +236,12 @@ func cmdValidate(args []string) int {
 			Hint:    "fix pack JSONC syntax or run `rig schema pack`",
 		})
 	} else {
+		packEntries := make([]config.PackEntry, 0, len(loadedPacks))
 		for _, lp := range loadedPacks {
 			allErrs = append(allErrs, config.ValidatePack(lp.Source, lp.Pack)...)
+			packEntries = append(packEntries, config.PackEntry{Source: lp.Source, Pack: lp.Pack})
 		}
+		allErrs = append(allErrs, config.ValidatePackHosts(packEntries)...)
 	}
 
 	flowFiles, err := config.DiscoverJSONC(cfg.FlowsDir)
@@ -397,6 +400,60 @@ func cmdDoctor(args []string) int {
 	return 0
 }
 
+func startSimProxy(eng *sim.Engine, cfg *config.Config, proxyFlag bool, proxyListenFlag, caCertFlag string) (*sim.Proxy, func(), error) {
+	if !proxyFlag && strings.TrimSpace(proxyListenFlag) == "" {
+		return nil, func() {}, nil
+	}
+	listenAddr := strings.TrimSpace(proxyListenFlag)
+	if listenAddr == "" && cfg != nil && cfg.Sim != nil {
+		listenAddr = strings.TrimSpace(cfg.Sim.Proxy)
+	}
+	if listenAddr == "" {
+		listenAddr = sim.DefaultProxyAddr
+	}
+	caCertPath := strings.TrimSpace(caCertFlag)
+	if caCertPath == "" && cfg != nil && cfg.Sim != nil {
+		caCertPath = strings.TrimSpace(cfg.Sim.CACert)
+	}
+	if caCertPath == "" {
+		caCertPath = sim.DefaultCACertPath
+	}
+
+	proxy, err := sim.NewProxy(eng, sim.ProxyOptions{
+		ListenAddr: listenAddr,
+		CACertPath: caCertPath,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		_ = proxy.Close()
+		return nil, nil, err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := proxy.Serve(ln); err != nil {
+			fmt.Fprintf(os.Stderr, "rig sim proxy error: %v\n", err)
+		}
+	}()
+	addr := ln.Addr().String()
+	fmt.Fprintf(os.Stdout, "rig sim proxy listening on http://%s (ca_cert=%s)\n", addr, caCertPath)
+	fmt.Fprintf(os.Stdout, "  export HTTPS_PROXY=http://%s\n", addr)
+	fmt.Fprintf(os.Stdout, "  export NODE_EXTRA_CA_CERTS=%s\n", caCertPath)
+	fmt.Fprintf(os.Stdout, "  export NODE_USE_ENV_PROXY=1\n")
+	fmt.Fprintf(os.Stdout, "  export SSL_CERT_FILE=%s\n", caCertPath)
+
+	cleanup := func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = proxy.Shutdown(shutCtx)
+		<-done
+	}
+	return proxy, cleanup, nil
+}
+
 func cmdSim(args []string) int {
 	if len(args) > 0 && args[0] == "probe" {
 		return cmdSimProbe(args[1:])
@@ -406,8 +463,11 @@ func cmdSim(args []string) int {
 	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
 	listen := fs.String("listen", "", "listen address (default from rig.jsonc or 127.0.0.1:18080)")
 	packsDir := fs.String("packs-dir", "", "local override packs directory")
+	proxyEnabled := fs.Bool("proxy", false, "start local HTTPS MITM proxy for pack hosts")
+	proxyListen := fs.String("proxy-listen", "", "explicit loopback MITM proxy listen address (implies --proxy)")
+	caCert := fs.String("ca-cert", "", "path to write public ephemeral CA cert PEM (default from rig.jsonc or .rig/ca.pem)")
 	if err := fs.Parse(args); err != nil {
-		return handleFlagErr(err, "rig sim [--listen 127.0.0.1:18080] | rig sim probe <pack> <METHOD> <path>")
+		return handleFlagErr(err, "rig sim [--listen 127.0.0.1:18080] [--proxy] [--proxy-listen 127.0.0.1:18081] [--ca-cert .rig/ca.pem] | rig sim probe <pack> <METHOD> <path>")
 	}
 
 	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
@@ -430,6 +490,12 @@ func cmdSim(args []string) int {
 		return printCLIError(os.Stderr, err.Error(), "check pack table/route definitions", "rig validate")
 	}
 	defer eng.Close()
+
+	_, stopProxy, err := startSimProxy(eng, cfg, *proxyEnabled, *proxyListen, *caCert)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig sim --proxy --proxy-listen 127.0.0.1:18081", "rig validate")
+	}
+	defer stopProxy()
 
 	ln, err := net.Listen("tcp", cfg.Sim.Listen)
 	if err != nil {
@@ -568,8 +634,11 @@ func cmdSimProbe(args []string) int {
 func cmdUp(args []string) int {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
+	proxyEnabled := fs.Bool("proxy", false, "start local HTTPS MITM proxy for pack hosts")
+	proxyListen := fs.String("proxy-listen", "", "explicit loopback MITM proxy listen address (implies --proxy)")
+	caCert := fs.String("ca-cert", "", "path to write public ephemeral CA cert PEM (default from rig.jsonc or .rig/ca.pem)")
 	if err := fs.Parse(args); err != nil {
-		return handleFlagErr(err, "rig up [--config rig.jsonc]")
+		return handleFlagErr(err, "rig up [--config rig.jsonc] [--proxy] [--proxy-listen 127.0.0.1:18081] [--ca-cert .rig/ca.pem]")
 	}
 
 	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
@@ -589,6 +658,12 @@ func cmdUp(args []string) int {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
 	}
 	defer eng.Close()
+
+	_, stopProxy, err := startSimProxy(eng, cfg, *proxyEnabled, *proxyListen, *caCert)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig up --proxy --proxy-listen 127.0.0.1:18081", "rig validate")
+	}
+	defer stopProxy()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

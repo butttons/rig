@@ -10,6 +10,10 @@
     "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
     "description": { "type": "string" },
     "base_path": { "type": "string" },
+    "hosts": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
     "spec": {
       "type": "object",
       "required": ["source"],

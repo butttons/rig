@@ -155,6 +155,17 @@ func NewEngine(packs []*config.Pack, secrets map[string]string) (*Engine, error)
 	return e, nil
 }
 
+// Packs returns the loaded packs in registration order.
+func (e *Engine) Packs() []*config.Pack {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]*config.Pack, 0, len(e.packOrder))
+	for _, name := range e.packOrder {
+		out = append(out, e.packs[name])
+	}
+	return out
+}
+
 // Close releases the underlying SQLite connection and any lazy namespace engines.
 func (e *Engine) Close() error {
 	e.nsMu.Lock()

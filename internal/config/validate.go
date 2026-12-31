@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -118,6 +119,16 @@ func ValidateConfig(file string, cfg *Config) []ValidationError {
 				Pointer: "/pg_proxy/upstream",
 				Message: "pg_proxy.upstream is required when pg_proxy.enabled is true",
 				Hint:    `set "upstream": "127.0.0.1:5432" in rig.jsonc`,
+			})
+		}
+	}
+	if cfg.Sim != nil && strings.TrimSpace(cfg.Sim.Proxy) != "" {
+		if err := ValidateLoopbackAddr(cfg.Sim.Proxy); err != nil {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: "/sim/proxy",
+				Message: err.Error(),
+				Hint:    `use a loopback address like "127.0.0.1:18081", "localhost:18081", or "[::1]:18081"`,
 			})
 		}
 	}
@@ -239,6 +250,29 @@ func ValidatePack(file string, p *Pack) []ValidationError {
 			Message: fmt.Sprintf("invalid pack name %q (must match ^[a-z0-9][a-z0-9_-]*$)", p.Name),
 			Hint:    `use a lowercase slug like "stripe" or "meta-graph"`,
 		})
+	}
+	seenHosts := make(map[string]bool, len(p.Hosts))
+	for i, h := range p.Hosts {
+		ptr := fmt.Sprintf("/hosts/%d", i)
+		if err := validatePackHost(h); err != nil {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: ptr,
+				Message: err.Error(),
+				Hint:    `use a lowercase hostname without scheme, path, or whitespace (e.g. "api.stripe.com")`,
+			})
+			continue
+		}
+		if seenHosts[h] {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: ptr,
+				Message: fmt.Sprintf("duplicate host %q in pack %q", h, p.Name),
+				Hint:    `remove the duplicate hostname entry from "hosts"`,
+			})
+			continue
+		}
+		seenHosts[h] = true
 	}
 	if p.Spec != nil {
 		if strings.TrimSpace(p.Spec.Source) == "" {
@@ -667,4 +701,81 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 func escapePointer(s string) string {
 	s = strings.ReplaceAll(s, "~", "~0")
 	return strings.ReplaceAll(s, "/", "~1")
+}
+
+// ValidateLoopbackAddr checks that addr is a valid host:port bound to loopback
+// (127.0.0.1, localhost, or ::1).
+func ValidateLoopbackAddr(addr string) error {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", addr, err)
+	}
+	if port == "" {
+		return fmt.Errorf("listen address %q is missing port", addr)
+	}
+	lh := strings.ToLower(strings.TrimSuffix(host, "."))
+	if lh != "127.0.0.1" && lh != "localhost" && lh != "::1" {
+		return fmt.Errorf("listen address %q must be loopback (127.0.0.1, localhost, or ::1)", addr)
+	}
+	return nil
+}
+
+func validatePackHost(h string) error {
+	if h == "" {
+		return fmt.Errorf("host must not be empty")
+	}
+	if strings.TrimSpace(h) != h {
+		return fmt.Errorf("host %q must not have leading or trailing whitespace", h)
+	}
+	if strings.ToLower(h) != h {
+		return fmt.Errorf("host %q must be lowercase", h)
+	}
+	if strings.ContainsAny(h, " \t\r\n/?#@:\\") {
+		return fmt.Errorf("host %q must be a bare hostname without scheme, port, path, or whitespace", h)
+	}
+	if strings.HasPrefix(h, ".") || strings.HasSuffix(h, ".") || strings.Contains(h, "..") {
+		return fmt.Errorf("host %q is not a valid hostname", h)
+	}
+	return nil
+}
+
+// PackEntry pairs a source file label with a parsed Pack for cross-pack validation.
+type PackEntry struct {
+	Source string
+	Pack   *Pack
+}
+
+// ValidatePackHosts checks for duplicate hostname claims across loaded packs.
+func ValidatePackHosts(entries []PackEntry) []ValidationError {
+	var errs []ValidationError
+	type owner struct {
+		name   string
+		source string
+	}
+	claimed := make(map[string]owner)
+	for _, entry := range entries {
+		if entry.Pack == nil {
+			continue
+		}
+		for i, raw := range entry.Pack.Hosts {
+			h := strings.ToLower(strings.TrimSpace(raw))
+			if h == "" {
+				continue
+			}
+			if prev, exists := claimed[h]; exists {
+				if prev.name == entry.Pack.Name && prev.source == entry.Source {
+					continue
+				}
+				errs = append(errs, ValidationError{
+					File:    entry.Source,
+					Pointer: fmt.Sprintf("/hosts/%d", i),
+					Message: fmt.Sprintf("host %q in pack %q is already claimed by pack %q (%s)", h, entry.Pack.Name, prev.name, prev.source),
+					Hint:    fmt.Sprintf("each upstream hostname can belong to only one pack; remove %q from %q or %q", h, entry.Pack.Name, prev.name),
+				})
+				continue
+			}
+			claimed[h] = owner{name: entry.Pack.Name, source: entry.Source}
+		}
+	}
+	return errs
 }

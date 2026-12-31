@@ -203,3 +203,39 @@ func TestCLIReportFlags(t *testing.T) {
 		t.Fatalf("expected non-zero exit for missing trace")
 	}
 }
+
+func TestCLIValidateRejectsDuplicatePackHosts(t *testing.T) {
+	tmp := t.TempDir()
+	packsDir := filepath.Join(tmp, "packs")
+	if err := os.MkdirAll(packsDir, 0o755); err != nil {
+		t.Fatalf("mkdir packs: %v", err)
+	}
+	packA := `{"name":"dup-a","hosts":["api.dup.example.com"],"routes":[{"method":"GET","path":"/ok","op":"static","response":{"ok":true}}]}`
+	packB := `{"name":"dup-b","hosts":["api.dup.example.com"],"routes":[{"method":"GET","path":"/ok","op":"static","response":{"ok":true}}]}`
+	if err := os.WriteFile(filepath.Join(packsDir, "dup-a.jsonc"), []byte(packA), 0o644); err != nil {
+		t.Fatalf("write dup-a: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(packsDir, "dup-b.jsonc"), []byte(packB), 0o644); err != nil {
+		t.Fatalf("write dup-b: %v", err)
+	}
+	cfgPath := filepath.Join(tmp, "rig.jsonc")
+	cfgJSON := fmt.Sprintf(`{"name":"dup-test","sim":{"packs_dir":%q}}`, packsDir)
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if code := runCLI([]string{"validate", "--config", cfgPath}); code == 0 {
+		t.Fatalf("expected validate to fail on duplicate pack hosts")
+	}
+}
+
+func TestCLISimGuideAndHelpMentionProxy(t *testing.T) {
+	if code := runCLI([]string{"guide", "sim"}); code != 0 {
+		t.Fatalf("guide sim exited %d", code)
+	}
+	if code := runCLI([]string{"sim", "--help"}); code != 0 {
+		t.Fatalf("sim --help exited %d", code)
+	}
+	if code := runCLI([]string{"up", "--help"}); code != 0 {
+		t.Fatalf("up --help exited %d", code)
+	}
+}

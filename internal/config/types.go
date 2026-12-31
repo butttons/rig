@@ -84,6 +84,8 @@ func (p *PgProxyConfig) ParsedTTL() (time.Duration, error) {
 // SimConfig configures the local API/Webhook simulator.
 type SimConfig struct {
 	Listen       string            `json:"listen,omitempty"`
+	Proxy        string            `json:"proxy,omitempty"`
+	CACert       string            `json:"ca_cert,omitempty"`
 	PacksDir     string            `json:"packs_dir,omitempty"`
 	EnabledPacks []string          `json:"enabled_packs,omitempty"`
 	Secrets      map[string]string `json:"secrets,omitempty"`
@@ -119,6 +121,7 @@ type Pack struct {
 	Name        string                `json:"name"`
 	Description string                `json:"description,omitempty"`
 	BasePath    string                `json:"base_path,omitempty"`
+	Hosts       []string              `json:"hosts,omitempty"`
 	Spec        *PackSpec             `json:"spec,omitempty"`
 	Tables      []TableSpec           `json:"tables,omitempty"`
 	Routes      []RouteSpec           `json:"routes"`

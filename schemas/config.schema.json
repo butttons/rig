@@ -45,6 +45,8 @@
       "additionalProperties": false,
       "properties": {
         "listen": { "type": "string", "default": "127.0.0.1:18080" },
+        "proxy": { "type": "string", "default": "127.0.0.1:18081" },
+        "ca_cert": { "type": "string", "default": ".rig/ca.pem" },
         "packs_dir": { "type": "string", "default": "rig/packs" },
         "enabled_packs": {
           "type": "array",

@@ -2,6 +2,7 @@
   // Declarative Resend Email API simulator pack
   "name": "resend",
   "description": "Local Resend API simulator capturing outbound emails in an inspectable SQLite table and ledger.",
+  "hosts": ["api.resend.com"],
   "tables": [
     {
       "name": "emails",

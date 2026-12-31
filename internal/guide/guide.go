@@ -40,10 +40,16 @@ Topics:
 	"packs": `# rig packs — Pure-JSONC Declarative API Simulators
 
 Built-in embedded packs (available offline, overridable via ./rig/packs/*.jsonc):
-  - stripe              Customers, subscriptions CRUD/cancel, checkout, portal, Stripe-Signature signer, fail-next-cancel fault
-  - resend              POST /emails stored in SQLite table & ledger, rate-limit fault
-  - meta-graph          FB Pages <-> IG Business Accounts, OAuth, subscribed_apps, menus/ice breakers, media/stories, messages, X-Hub-Signature-256 signer, expire-token/rate-limit/invalid-attachment faults
-  - cf-analytics-engine POST /client/v4/accounts/:accountId/analytics_engine/sql returning seeded rows
+  - stripe              hosts: [api.stripe.com] — Customers, subscriptions CRUD/cancel, checkout, portal, Stripe-Signature signer, fail-next-cancel fault
+  - resend              hosts: [api.resend.com] — POST /emails stored in SQLite table & ledger, rate-limit fault
+  - meta-graph          hosts: [graph.facebook.com, graph.instagram.com] — FB Pages <-> IG Business Accounts, OAuth, subscribed_apps, menus/ice breakers, media/stories, messages, X-Hub-Signature-256 signer, expire-token/rate-limit/invalid-attachment faults
+  - cf-analytics-engine hosts: [api.cloudflare.com] — POST /client/v4/accounts/:accountId/analytics_engine/sql returning seeded rows
+
+Upstream Hostnames (MITM Proxy Interception):
+  - Optional "hosts": ["api.example.com"] declares which upstream hostnames a pack intercepts
+    when running rig sim --proxy or rig up --proxy.
+  - Hostnames must be lowercase bare hostnames (no scheme, port, path, or whitespace).
+  - Duplicate hostname claims across packs are rejected by rig validate and proxy startup.
 
 5 Generic Primitives:
   1. tables   SQLite DDL + seed rows (TEXT, INTEGER, REAL, BOOLEAN, JSON)
@@ -58,6 +64,7 @@ OpenAPI Spec Contract & Strict Request Validation:
   - "spec": { "source": "openapi.json", "sha256": "<optional-64-hex>" }
   - Route "request_schema": strictly validated in rig sim (returns 422 rig_request_schema_violation on mismatch)
   - Route "response_schema": validated during rig probe --offline / --spec / --live
+  - "record_ledger": defaults to true and records all matching requests, including 422 schema rejections
 
 Generate a pack from OpenAPI 3.0 / 3.1 JSON (zero drift):
   rig pack sync --from-openapi openapi.json --name my-api --out rig/packs/my-api.jsonc
@@ -212,11 +219,33 @@ Next:
 
 Start standalone:
   rig sim --listen 127.0.0.1:18080 --packs-dir rig/packs
+  rig sim --proxy [--proxy-listen 127.0.0.1:18081] [--ca-cert .rig/ca.pem]
+  rig up  --proxy [--proxy-listen 127.0.0.1:18081] [--ca-cert .rig/ca.pem]
+
+Local HTTPS MITM Proxy (--proxy):
+  - Generates an ephemeral ECDSA P-256 Root CA strictly in memory (private key is NEVER written to disk).
+  - Writes ONLY the public CA certificate PEM (0644) to --ca-cert (default sim.ca_cert or .rig/ca.pem).
+  - Mints per-host leaf TLS certificates on demand (cached in memory).
+  - Intercepts HTTPS (CONNECT) and plain HTTP proxy requests for hosts listed in pack "hosts" arrays.
+  - Unknown hosts return HTTP 403 JSON (rig_proxy_blocked_host) and NEVER dial out to the network.
+
+  Zero-code-change environment variables:
+    export HTTPS_PROXY=http://127.0.0.1:18081
+    export NODE_EXTRA_CA_CERTS=.rig/ca.pem   # Node.js
+    export NODE_USE_ENV_PROXY=1              # Node.js fetch/undici env proxy support
+    export SSL_CERT_FILE=.rig/ca.pem         # Go, Rust (rustls/openssl), Python (requests/httpx)
+
+  Caveat — Cloudflare workerd:
+    workerd ignores HTTPS_PROXY, so Cloudflare Workers should continue using *_BASE_URL overrides
+    pointing at http://127.0.0.1:18080/<pack>.
 
 Routing:
   /<pack>/<route>    e.g. http://127.0.0.1:18080/stripe/v1/customers
   /<route>           direct match (or with X-Rig-Pack: <pack>)
   X-Rig-Namespace    optional header isolating state/faults/ledger per namespace (defaults to "default")
+
+Ledger Behavior:
+  record_ledger defaults to true and records all matching requests, including 422 request_schema rejections.
 
 Universal Control Plane:
   POST /_sim/reset      Reset all tables to initial seeds, clear faults & ledger

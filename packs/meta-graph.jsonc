@@ -2,6 +2,7 @@
   // Declarative Meta Graph API simulator pack (FB pages <-> IG business accounts, OAuth, webhooks, messaging, media)
   "name": "meta-graph",
   "description": "Local Meta Graph API v25.0 simulator with FB Pages, linked IG Business Accounts, OAuth exchange, subscribed_apps, menus/ice breakers, posts/stories, outbound messages, X-Hub-Signature-256 signer, and fault recipes.",
+  "hosts": ["graph.facebook.com", "graph.instagram.com"],
   "tables": [
     {
       "name": "pages",
