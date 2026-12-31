@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/butttons/rig/internal/timeexpr"
 	"github.com/google/uuid"
 )
 
@@ -31,13 +32,13 @@ func (c *EvalContext) Lookup(expr string) (any, bool) {
 	case "now":
 		t := c.Now
 		if t.IsZero() {
-			t = time.Now().UTC()
+			t = timeexpr.Now()
 		}
 		return t.UTC().Format(time.RFC3339), true
 	case "unix":
 		t := c.Now
 		if t.IsZero() {
-			t = time.Now().UTC()
+			t = timeexpr.Now()
 		}
 		return t.Unix(), true
 	case "row":
@@ -107,20 +108,30 @@ func lookupNested(m map[string]any, path []string) (any, bool) {
 func EvalValue(v any, ctx *EvalContext) (any, bool) {
 	switch x := v.(type) {
 	case string:
-		trimmed := strings.TrimSpace(x)
-		if loc := rePlaceholder.FindStringSubmatchIndex(trimmed); loc != nil && loc[0] == 0 && loc[1] == len(trimmed) {
-			expr := trimmed[loc[2]:loc[3]]
-			val, ok := ctx.Lookup(expr)
-			if !ok {
-				return nil, false
-			}
-			return val, true
-		}
 		if !strings.Contains(x, "{{") {
 			return x, true
 		}
+		baseNow := ctx.Now
+		if baseNow.IsZero() {
+			baseNow = timeexpr.Now()
+		}
+		trimmed := strings.TrimSpace(x)
+		if loc := rePlaceholder.FindStringSubmatchIndex(trimmed); loc != nil && loc[0] == 0 && loc[1] == len(trimmed) {
+			expr := trimmed[loc[2]:loc[3]]
+			if val, ok := ctx.Lookup(expr); ok {
+				return val, true
+			}
+			if tv, ok := timeexpr.Eval(expr, baseNow); ok {
+				return tv, true
+			}
+			return nil, false
+		}
+		expanded := timeexpr.ExpandAt(x, baseNow)
+		if !strings.Contains(expanded, "{{") {
+			return expanded, true
+		}
 		anyMatched := false
-		out := rePlaceholder.ReplaceAllStringFunc(x, func(m string) string {
+		out := rePlaceholder.ReplaceAllStringFunc(expanded, func(m string) string {
 			sub := rePlaceholder.FindStringSubmatch(m)
 			if len(sub) < 2 {
 				return m
@@ -132,7 +143,7 @@ func EvalValue(v any, ctx *EvalContext) (any, bool) {
 			anyMatched = true
 			return stringify(val)
 		})
-		return out, anyMatched || !rePlaceholder.MatchString(x)
+		return out, anyMatched || !rePlaceholder.MatchString(expanded)
 
 	case map[string]any:
 		res := make(map[string]any, len(x))

@@ -23,6 +23,7 @@ import (
 	"github.com/butttons/rig/internal/ext"
 	"github.com/butttons/rig/internal/mote"
 	"github.com/butttons/rig/internal/sim"
+	"github.com/butttons/rig/internal/timeexpr"
 	"github.com/butttons/rig/internal/video"
 	"github.com/butttons/rig/internal/visual"
 )
@@ -1376,7 +1377,7 @@ func checkExpect(exp *config.ExpectSpec, status int, hdrs http.Header, body []by
 		}
 		sort.Strings(hKeys)
 		for _, k := range hKeys {
-			want := exp.Headers[k]
+			want := timeexpr.Expand(exp.Headers[k])
 			if hdrs == nil || !strings.Contains(hdrs.Get(k), want) {
 				got := ""
 				if hdrs != nil {
@@ -1386,8 +1387,8 @@ func checkExpect(exp *config.ExpectSpec, status int, hdrs http.Header, body []by
 			}
 		}
 	}
-	if exp.Contains != "" && !strings.Contains(string(body), exp.Contains) {
-		return fmt.Errorf("body does not contain %q (got %s)", exp.Contains, truncate(string(body), 160))
+	if wantContains := timeexpr.Expand(exp.Contains); wantContains != "" && !strings.Contains(string(body), wantContains) {
+		return fmt.Errorf("body does not contain %q (got %s)", wantContains, truncate(string(body), 160))
 	}
 	if len(exp.JSON) > 0 {
 		var parsed map[string]any
@@ -1400,7 +1401,7 @@ func checkExpect(exp *config.ExpectSpec, status int, hdrs http.Header, body []by
 		}
 		sort.Strings(jKeys)
 		for _, path := range jKeys {
-			want := exp.JSON[path]
+			want := timeexpr.ExpandAny(exp.JSON[path])
 			got, ok := lookupDot(parsed, path)
 			if !ok {
 				return fmt.Errorf("json path %q missing in response", path)
@@ -1436,7 +1437,7 @@ func renderActorString(s, actorName string, actor config.ActorConfig) string {
 	if !strings.Contains(s, "{{") {
 		return s
 	}
-	return reActorTmpl.ReplaceAllStringFunc(s, func(m string) string {
+	out := reActorTmpl.ReplaceAllStringFunc(s, func(m string) string {
 		sub := reActorTmpl.FindStringSubmatch(m)
 		if len(sub) < 3 {
 			return m
@@ -1462,6 +1463,7 @@ func renderActorString(s, actorName string, actor config.ActorConfig) string {
 		}
 		return ""
 	})
+	return timeexpr.Expand(out)
 }
 
 func renderActorHeaders(m map[string]string, actorName string, actor config.ActorConfig) map[string]string {

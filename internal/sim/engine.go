@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/butttons/rig/internal/config"
+	"github.com/butttons/rig/internal/timeexpr"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
@@ -141,7 +142,7 @@ func NewEngine(packs []*config.Pack, secrets map[string]string) (*Engine, error)
 		faults:     make(map[string][]activeFault),
 		snapshots:  make(map[string]*snapshotState),
 		client:     client,
-		nowFn:      func() time.Time { return time.Now().UTC() },
+		nowFn:      timeexpr.Now,
 		namespaces: make(map[string]*Engine),
 	}
 
@@ -296,7 +297,7 @@ func (e *Engine) registerPackLocked(p *config.Pack) error {
 			return fmt.Errorf("create table %s.%s: %w", p.Name, tbl.Name, err)
 		}
 		if len(tbl.Seed) > 0 {
-			if err := e.insertRowsLocked(p.Name, tbl.Name, tbl.Seed); err != nil {
+			if err := e.insertRowsLocked(p.Name, tbl.Name, expandSeedRows(tbl.Seed, e.nowFn())); err != nil {
 				return fmt.Errorf("seed table %s.%s: %w", p.Name, tbl.Name, err)
 			}
 		}
@@ -343,7 +344,7 @@ func (e *Engine) Reset() error {
 		p := e.packs[pname]
 		for _, tbl := range p.Tables {
 			if len(tbl.Seed) > 0 {
-				if err := e.insertRowsLocked(p.Name, tbl.Name, tbl.Seed); err != nil {
+				if err := e.insertRowsLocked(p.Name, tbl.Name, expandSeedRows(tbl.Seed, e.nowFn())); err != nil {
 					return err
 				}
 			}
@@ -394,7 +395,7 @@ func (e *Engine) Seed(packName, tableName string, rows []map[string]any) error {
 	if _, ok := e.packs[packName]; !ok {
 		return fmt.Errorf("unknown pack %q", packName)
 	}
-	return e.insertRowsLocked(packName, tableName, rows)
+	return e.insertRowsLocked(packName, tableName, expandSeedRows(rows, e.nowFn()))
 }
 
 // SetFault activates a named fault on a pack, or clears all faults on that pack when clear=true.
@@ -475,11 +476,11 @@ func (e *Engine) TriggerWebhook(ctx context.Context, packName, signerName, targe
 	var bodyBytes []byte
 	switch v := payload.(type) {
 	case string:
-		bodyBytes = []byte(v)
+		bodyBytes = []byte(timeexpr.ExpandAt(v, now))
 	case []byte:
-		bodyBytes = v
+		bodyBytes = []byte(timeexpr.ExpandAt(string(v), now))
 	default:
-		bodyBytes, err = json.Marshal(payload)
+		bodyBytes, err = json.Marshal(timeexpr.ExpandAnyAt(payload, now))
 		if err != nil {
 			return 0, nil, "", "", err
 		}
@@ -509,7 +510,7 @@ func (e *Engine) TriggerWebhook(ctx context.Context, packName, signerName, targe
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range extraHeaders {
-		req.Header.Set(k, v)
+		req.Header.Set(k, timeexpr.ExpandAt(v, now))
 	}
 	if sigHeader != "" {
 		req.Header.Set(sigHeader, sigValue)
@@ -1142,6 +1143,21 @@ func (e *Engine) executeRouteLocked(rt *compiledRoute, ctx *EvalContext) (int, m
 	}
 
 	return http.StatusInternalServerError, respHeaders, nil, nil, fmt.Errorf("unsupported op %q", spec.Op)
+}
+
+func expandSeedRows(rows []map[string]any, now time.Time) []map[string]any {
+	if len(rows) == 0 {
+		return rows
+	}
+	out := make([]map[string]any, len(rows))
+	for i, row := range rows {
+		if expanded, ok := timeexpr.ExpandAnyAt(row, now).(map[string]any); ok {
+			out[i] = expanded
+		} else {
+			out[i] = row
+		}
+	}
+	return out
 }
 
 func (e *Engine) insertRowsLocked(packName, tableName string, rows []map[string]any) error {

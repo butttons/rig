@@ -48,6 +48,7 @@ Built-in embedded packs (available offline, overridable via ./rig/packs/*.jsonc)
   1. tables   SQLite DDL + seed rows (TEXT, INTEGER, REAL, BOOLEAN, JSON)
   2. routes   select | insert | update | delete | static | sse
               Templates: {{params.*}}, {{query.*}}, {{body.*}}, {{headers.*}}, {{row.*}}, {{rows}}, {{uuid}}, {{now}}, {{unix}}
+              Date/time: {{today}}, {{now_iso}}, {{now_unix}}, {{now_ms}} (offsets: ms/s/m/h/d/w, optional @<IANA_TZ>)
   3. signers  hmac-sha256 | stripe (t=<ts>,v1=<hex>) | meta (sha256=<hex>)
   4. faults   Named stateful/transient fault recipes (once / count / persistent)
   5. schema   Run 'rig schema pack' for the full JSON Schema
@@ -151,6 +152,15 @@ Step Kinds:
 
 Actor Templates:
   {{actor.name}}, {{actor.plan}}, {{actor.role}}, {{actor.tenant}}, {{actor.token}}, {{actor.vars.<key>}}
+
+Relative Date/Time Templates (packs, seeds, webhooks, flows, expectations):
+  {{today}} / {{today+7d}} / {{today-1d}}           YYYY-MM-DD (also supports h, m, s, w offsets)
+  {{now_iso}} / {{now_iso+2h}} / {{now_iso-30m}}    RFC3339 timestamp (UTC or @TZ offset)
+  {{now_unix}} / {{now_unix+3600s}}                 Unix epoch seconds (integer string)
+  {{now_ms}} / {{now_ms+5000ms}}                    Unix epoch milliseconds (integer string)
+  Optional @<IANA_TZ> suffix (e.g. {{today@UTC}}, {{today@Asia/Kolkata}}).
+  Compound offsets supported (e.g. {{now_iso+1d2h}}). Unknown {{...}} tokens stay untouched.
+  Env vars: RIG_NOW (RFC3339 deterministic clock pin), RIG_TZ (default IANA timezone, fallback UTC).
 
 Next:
   rig guide cdp
