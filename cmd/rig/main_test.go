@@ -113,6 +113,9 @@ func TestCLIHelpAndUnmatchedFilters(t *testing.T) {
 	if code := runCLI([]string{"probe", "--help"}); code != 0 {
 		t.Fatalf("probe --help exited %d, want 0", code)
 	}
+	if code := runCLI([]string{"report", "--help"}); code != 0 {
+		t.Fatalf("report --help exited %d, want 0", code)
+	}
 	if code := runCLI([]string{"run", "--flow", "does-not-exist"}); code == 0 {
 		t.Fatalf("expected non-zero exit when --flow matches 0 cases")
 	}
@@ -147,5 +150,38 @@ func TestExplicitConfigBypassesSplitBrain(t *testing.T) {
 	}
 	if code := runCLI([]string{"validate", "--config", "rig.jsonc"}); code != 0 {
 		t.Fatalf("expected validate --config rig.jsonc to succeed, exited %d", code)
+	}
+}
+
+func TestCLIReportFlags(t *testing.T) {
+	tmp := t.TempDir()
+	tracePath := filepath.Join(tmp, "trace.json")
+	if err := os.WriteFile(tracePath, []byte(`{"version":"1","generated_at":"2026-01-01T00:00:00Z","total_flows":1,"passed":1,"flows":[{"flow_id":"smoke","actor":"default","status":"pass","duration_ms":5,"steps":[{"index":0,"verb":"http","status":"pass","duration_ms":5}]}]}`), 0o644); err != nil {
+		t.Fatalf("write trace.json: %v", err)
+	}
+
+	outHTML := filepath.Join(tmp, "custom-report.html")
+	if code := runCLI([]string{"report", "--in", tmp, "--out", outHTML, "--embed-images=false"}); code != 0 {
+		t.Fatalf("report exited %d, want 0", code)
+	}
+	data, err := os.ReadFile(outHTML)
+	if err != nil {
+		t.Fatalf("read generated report: %v", err)
+	}
+	if !strings.Contains(string(data), "smoke") {
+		t.Fatalf("expected flow ID 'smoke' in generated report")
+	}
+
+	// Default --out derived from --in file path.
+	if code := runCLI([]string{"report", "--in", tracePath}); code != 0 {
+		t.Fatalf("report with file --in exited %d, want 0", code)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "report.html")); err != nil {
+		t.Fatalf("expected default report.html next to trace.json: %v", err)
+	}
+
+	// Missing trace must fail cleanly.
+	if code := runCLI([]string{"report", "--in", filepath.Join(tmp, "missing-dir")}); code == 0 {
+		t.Fatalf("expected non-zero exit for missing trace")
 	}
 }
