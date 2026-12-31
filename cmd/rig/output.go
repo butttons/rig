@@ -65,11 +65,7 @@ func printJSON(w io.Writer, v any, full bool) error {
 	if err != nil {
 		return err
 	}
-	out := BoundText(string(b), full)
-	if !strings.HasSuffix(out, "\n") {
-		out += "\n"
-	}
-	_, err = io.WriteString(w, out)
+	_, err = io.WriteString(w, string(b)+"\n")
 	return err
 }
 

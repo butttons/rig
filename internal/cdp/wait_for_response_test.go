@@ -268,3 +268,36 @@ func TestWaitForResponseEmptyTimeoutMessage(t *testing.T) {
 		t.Fatalf("expected recent responses: none, got %v", err)
 	}
 }
+
+func TestWaitForResponseCanceledFails(t *testing.T) {
+	p := &Page{}
+	p.markAction()
+	emitNetEvent(p, "Network.requestWillBeSent", map[string]any{
+		"requestId": "req-cancel",
+		"request":   map[string]any{"method": "GET", "url": "http://127.0.0.1:8080/api/abort"},
+	})
+	emitNetEvent(p, "Network.responseReceived", map[string]any{
+		"requestId": "req-cancel",
+		"response":  map[string]any{"url": "http://127.0.0.1:8080/api/abort", "status": 200},
+	})
+	emitNetEvent(p, "Network.loadingFailed", map[string]any{
+		"requestId": "req-cancel",
+		"errorText": "net::ERR_ABORTED",
+		"canceled":  true,
+	})
+
+	err := p.WaitForResponse(context.Background(), driver.WaitForResponseOptions{
+		URLPattern: "/api/abort",
+		TimeoutMS:  100,
+	})
+	if err == nil || !strings.Contains(err.Error(), "ERR_ABORTED") {
+		t.Fatalf("expected ERR_ABORTED failure for canceled response, got %v", err)
+	}
+	// Completed/failed request ID must be removed from p.requests.
+	p.mu.Lock()
+	_, stillTracked := p.requests["req-cancel"]
+	p.mu.Unlock()
+	if stillTracked {
+		t.Fatal("expected req-cancel to be deleted from p.requests after loadingFailed")
+	}
+}

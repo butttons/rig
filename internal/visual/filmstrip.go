@@ -9,6 +9,11 @@ import (
 	"strings"
 )
 
+// maxFilmstripEmbedBytes caps total base64-inlined PNG bytes in diff.html.
+// Once reached, remaining panes fall back to relative <img src="..."> links.
+// Variable so unit tests can verify fallback behavior without writing 32 MiB.
+var maxFilmstripEmbedBytes int64 = 32 << 20
+
 // GenerateFilmstrip writes a self-contained single-file HTML Diff Filmstrip
 // (.rig/out/diff.html) displaying the Artboard 3 Full Suite Reel hero with
 // interactive chapter seeking, followed by flagged visual diffs and per-flow clips.
@@ -475,6 +480,7 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
 	}
 
 	// Section 2: Flagged frames
+	var embeddedBytes int64
 	b.WriteString(`<h2>Flagged frames</h2>`)
 	if len(flagged) == 0 {
 		b.WriteString(`<div class="empty">All frames match baselines — 0 visual diffs, 0 invariant failures.</div>`)
@@ -503,9 +509,9 @@ func GenerateFilmstrip(rep *RunReport) (string, error) {
 			b.WriteString(`</div></div>`)
 
 			b.WriteString(`<div class="grid">`)
-			writeImgPane(&b, "Baseline", f.BaselinePath, "No baseline yet (run rig bless)")
-			writeImgPane(&b, "Actual", f.ActualPath, "Missing actual PNG")
-			writeImgPane(&b, "Diff", f.DiffPath, "No pixel diff")
+			writeImgPane(&b, outDir, "Baseline", f.BaselinePath, "No baseline yet (run rig bless)", &embeddedBytes)
+			writeImgPane(&b, outDir, "Actual", f.ActualPath, "Missing actual PNG", &embeddedBytes)
+			writeImgPane(&b, outDir, "Diff", f.DiffPath, "No pixel diff", &embeddedBytes)
 			b.WriteString(`</div>`)
 
 			if f.Error != "" {
@@ -639,14 +645,24 @@ func videoRelPath(outDir, videoPath string) string {
 	return filepath.ToSlash(videoPath)
 }
 
-func writeImgPane(b *strings.Builder, label, imgPath, emptyMsg string) {
+func writeImgPane(b *strings.Builder, outDir, label, imgPath, emptyMsg string, embeddedBytes *int64) {
 	b.WriteString(`<div class="pane"><div class="pane-label">` + html.EscapeString(label) + `</div>`)
 	if imgPath != "" {
-		if data, err := os.ReadFile(imgPath); err == nil {
-			uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
-			fmt.Fprintf(b, `<img src="%s" alt="%s">`, uri, html.EscapeString(label))
-			b.WriteString(`</div>`)
-			return
+		if info, err := os.Stat(imgPath); err == nil {
+			if embeddedBytes != nil && *embeddedBytes+info.Size() <= maxFilmstripEmbedBytes {
+				if data, err := os.ReadFile(imgPath); err == nil {
+					*embeddedBytes += int64(len(data))
+					uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
+					fmt.Fprintf(b, `<img src="%s" alt="%s">`, uri, html.EscapeString(label))
+					b.WriteString(`</div>`)
+					return
+				}
+			} else {
+				rel := html.EscapeString(videoRelPath(outDir, imgPath))
+				fmt.Fprintf(b, `<img src="%s" alt="%s">`, rel, html.EscapeString(label))
+				b.WriteString(`</div>`)
+				return
+			}
 		}
 	}
 	b.WriteString(`<div class="placeholder">` + html.EscapeString(emptyMsg) + `</div></div>`)

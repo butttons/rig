@@ -20,6 +20,7 @@ import (
 	"github.com/butttons/rig/internal/cdp"
 	"github.com/butttons/rig/internal/config"
 	"github.com/butttons/rig/internal/driver"
+	"github.com/butttons/rig/internal/ext"
 	"github.com/butttons/rig/internal/mote"
 	"github.com/butttons/rig/internal/sim"
 	"github.com/butttons/rig/internal/video"
@@ -32,6 +33,7 @@ type Options struct {
 	Flows       []*config.Flow
 	Sim         *sim.Engine   // optional in-process simulator (cloned per worker for <1ms isolation)
 	SimBaseURL  string        // optional external running simulator URL (routes sim.* via /_sim/* HTTP)
+	Extensions  *ext.Manager  // optional running rig-ext-* extensions (for ext.<name>.<verb> steps)
 	Browser     *cdp.Browser  // optional pre-launched Chromium instance (auto-launched if nil and any flow uses cdp.*)
 	Mote        *mote.Options // optional mote driver options override (used when cfg.Driver == "mote")
 	Visual      *visual.Store // optional visual diff store (defaults to rig/baselines & .rig/out)
@@ -258,6 +260,21 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	sem := make(chan struct{}, workerCount)
 	execIdx := func(idx int) {
+		if err := ctx.Err(); err != nil {
+			it := items[idx]
+			results[idx] = CaseResult{
+				FlowID:    it.flow.ID,
+				Actor:     it.actorName,
+				Plan:      it.actor.Plan,
+				Role:      it.actor.Role,
+				Tenant:    it.actor.Tenant,
+				Passed:    false,
+				FailedAt:  "cancelled",
+				RootCause: err.Error(),
+				Repro:     fmt.Sprintf("rig run --flow %s --actor %s", it.flow.ID, it.actorName),
+			}
+			return
+		}
 		var curBrowser *cdp.Browser
 		var curBrowserErr error
 		if itemNeedsUI[idx] && needsCDP && !itemNeedsMote[idx] {
@@ -266,7 +283,23 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			curBrowser, curBrowserErr = getBrowser()
 		}
 
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			it := items[idx]
+			results[idx] = CaseResult{
+				FlowID:    it.flow.ID,
+				Actor:     it.actorName,
+				Plan:      it.actor.Plan,
+				Role:      it.actor.Role,
+				Tenant:    it.actor.Tenant,
+				Passed:    false,
+				FailedAt:  "cancelled",
+				RootCause: ctx.Err().Error(),
+				Repro:     fmt.Sprintf("rig run --flow %s --actor %s", it.flow.ID, it.actorName),
+			}
+			return
+		}
 		defer func() { <-sem }()
 
 		var localSim *sim.Engine
@@ -280,7 +313,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			localSim = ws.eng
 			runCfg = ws.cfg
 		}
-		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, recordFormat, writePerFlow, opts.SlowMoMS, &encodeWG, onSegment, items[idx])
+		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, opts.Extensions, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, recordFormat, writePerFlow, opts.SlowMoMS, &encodeWG, onSegment, items[idx])
 	}
 
 	var parallelIndices []int
@@ -383,6 +416,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			rep.Visual = vr
 		}
 	}
+	secrets := collectSecrets(cfg)
+	for i := range results {
+		if results[i].RootCause != "" {
+			results[i].RootCause = redactSecrets(results[i].RootCause, secrets)
+		}
+	}
+
 	clusterMap := map[string]*FailureCluster{}
 	for _, r := range results {
 		if r.Passed {
@@ -390,7 +430,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			continue
 		}
 		rep.Failed++
-		sig := r.FailedAt + ": " + r.RootCause
+		sig := redactSecrets(r.FailedAt+": "+r.RootCause, secrets)
 		cl, ok := clusterMap[sig]
 		if !ok {
 			cl = &FailureCluster{Signature: sig, Repro: r.Repro}
@@ -441,7 +481,7 @@ func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilt
 	return items
 }
 
-func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir, recordFormat string, writePerFlow bool, slowMoMS int, encodeWG *sync.WaitGroup, onSegment func(video.Segment), item workItem) CaseResult {
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, extMgr *ext.Manager, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir, recordFormat string, writePerFlow bool, slowMoMS int, encodeWG *sync.WaitGroup, onSegment func(video.Segment), item workItem) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		FlowID: item.flow.ID,
@@ -459,14 +499,17 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 	}
 
 	actorCopy := item.actor
-	if simSurf, ok := cfg.Surfaces["sim"]; ok && simSurf.BaseURL != "" {
-		vars := make(map[string]string, len(item.actor.Vars)+1)
-		for k, v := range item.actor.Vars {
-			vars[k] = v
-		}
-		vars["__rig_sim_url"] = strings.TrimRight(simSurf.BaseURL, "/")
-		actorCopy.Vars = vars
+	vars := make(map[string]string, len(item.actor.Vars)+4)
+	for k, v := range item.actor.Vars {
+		vars[k] = v
 	}
+	if simSurf, ok := cfg.Surfaces["sim"]; ok && simSurf.BaseURL != "" {
+		vars["__rig_sim_url"] = strings.TrimRight(simSurf.BaseURL, "/")
+	}
+	for k, v := range extMgr.Vars() {
+		vars[k] = v
+	}
+	actorCopy.Vars = vars
 
 	var ui driver.UIDriver
 	var cdpPage *cdp.Page
@@ -556,6 +599,13 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		if stepLabel == "" {
 			stepLabel = fmt.Sprintf("step[%d](%s)", i, step.Kind)
 		}
+		if err := ctx.Err(); err != nil {
+			res.Passed = false
+			res.FailedAt = stepLabel
+			res.RootCause = err.Error()
+			res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
+			break
+		}
 		res.StepsRun = i + 1
 		if isUIStep(step.Kind) && ui == nil {
 			if moteOpts != nil && (cfg.Driver == "mote" || strings.HasPrefix(step.Kind, "mote.")) {
@@ -601,7 +651,7 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		if cdpPage != nil && isBrowserStep(step.Kind) {
 			ranBrowserStep = true
 		}
-		if err := execStep(ctx, cfg, client, localSim, simBaseURL, simNamespace, ui, visStore, item.flow.ID, item.flow.SourceDir, baseDir, item.actorName, actorCopy, step); err != nil {
+		if err := execStep(ctx, cfg, client, localSim, simBaseURL, simNamespace, extMgr, ui, visStore, item.flow.ID, item.flow.SourceDir, baseDir, item.actorName, &actorCopy, step); err != nil {
 			res.Passed = false
 			res.FailedAt = stepLabel
 			res.RootCause = err.Error()
@@ -619,7 +669,31 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 	return res
 }
 
-func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL, simNamespace string, ui driver.UIDriver, visStore *visual.Store, flowID, flowDir, baseDir, actorName string, actor config.ActorConfig, step config.StepSpec) error {
+func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL, simNamespace string, extMgr *ext.Manager, ui driver.UIDriver, visStore *visual.Store, flowID, flowDir, baseDir, actorName string, actorPtr *config.ActorConfig, step config.StepSpec) error {
+	actor := *actorPtr
+	if strings.HasPrefix(step.Kind, "ext.") {
+		parts := strings.SplitN(strings.TrimPrefix(step.Kind, "ext."), ".", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return fmt.Errorf("invalid extension step kind %q (expected ext.<name>.<verb>)", step.Kind)
+		}
+		sr, err := extMgr.InvokeStep(ctx, parts[0], parts[1], map[string]any{
+			"step":  step,
+			"actor": actorName,
+			"vars":  actor.Vars,
+		})
+		if err != nil {
+			return err
+		}
+		if sr != nil && len(sr.Extract) > 0 {
+			if actorPtr.Vars == nil {
+				actorPtr.Vars = map[string]string{}
+			}
+			for k, v := range sr.Extract {
+				actorPtr.Vars[k] = v
+			}
+		}
+		return nil
+	}
 	switch step.Kind {
 	case "sim.seed":
 		rows := make([]map[string]any, len(step.Rows))
@@ -1260,10 +1334,11 @@ func callMCP(ctx context.Context, cfg *config.Config, client *http.Client, actor
 			IsError bool `json:"isError"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(respBody, &rpcResp); err == nil {
-		if rpcResp.Error != nil || rpcResp.Result.IsError {
-			return false, resp.StatusCode, respBody, nil
-		}
+	if err := json.Unmarshal(respBody, &rpcResp); err != nil {
+		return false, resp.StatusCode, respBody, fmt.Errorf("invalid MCP JSON-RPC response: %w", err)
+	}
+	if rpcResp.Error != nil || rpcResp.Result.IsError {
+		return false, resp.StatusCode, respBody, nil
 	}
 	return true, resp.StatusCode, respBody, nil
 }
@@ -1287,13 +1362,21 @@ func checkExpect(exp *config.ExpectSpec, status int, hdrs http.Header, body []by
 			return fmt.Errorf("status=%d, want one of %v", status, exp.StatusIn)
 		}
 	}
-	for k, want := range exp.Headers {
-		if hdrs == nil || !strings.Contains(hdrs.Get(k), want) {
-			got := ""
-			if hdrs != nil {
-				got = hdrs.Get(k)
+	if len(exp.Headers) > 0 {
+		hKeys := make([]string, 0, len(exp.Headers))
+		for k := range exp.Headers {
+			hKeys = append(hKeys, k)
+		}
+		sort.Strings(hKeys)
+		for _, k := range hKeys {
+			want := exp.Headers[k]
+			if hdrs == nil || !strings.Contains(hdrs.Get(k), want) {
+				got := ""
+				if hdrs != nil {
+					got = hdrs.Get(k)
+				}
+				return fmt.Errorf("header %q=%q, want substring %q", k, got, want)
 			}
-			return fmt.Errorf("header %q=%q, want substring %q", k, got, want)
 		}
 	}
 	if exp.Contains != "" && !strings.Contains(string(body), exp.Contains) {
@@ -1304,7 +1387,13 @@ func checkExpect(exp *config.ExpectSpec, status int, hdrs http.Header, body []by
 		if err := json.Unmarshal(body, &parsed); err != nil {
 			return fmt.Errorf("expected JSON object body: %w", err)
 		}
-		for path, want := range exp.JSON {
+		jKeys := make([]string, 0, len(exp.JSON))
+		for k := range exp.JSON {
+			jKeys = append(jKeys, k)
+		}
+		sort.Strings(jKeys)
+		for _, path := range jKeys {
+			want := exp.JSON[path]
 			got, ok := lookupDot(parsed, path)
 			if !ok {
 				return fmt.Errorf("json path %q missing in response", path)
@@ -1534,6 +1623,87 @@ func annotateConnRefused(surface string, err error) error {
 		return fmt.Errorf("%w (hint: surface %q is unreachable — start local services or run `rig up`)", err, surface)
 	}
 	return err
+}
+
+var reJSONSecretField = regexp.MustCompile(`(?i)"([^"]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization|cookie|jwt|session)[^"]*)"\s*:\s*"([^"]+)"`)
+
+func collectSecrets(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if len(s) >= 4 {
+			seen[s] = true
+		}
+	}
+	addHeader := func(k, v string) {
+		lk := strings.ToLower(k)
+		if lk != "authorization" && lk != "proxy-authorization" && lk != "cookie" && lk != "x-api-key" && lk != "x-auth-token" {
+			return
+		}
+		add(v)
+		if lk == "authorization" || lk == "proxy-authorization" {
+			if parts := strings.Fields(v); len(parts) >= 2 {
+				add(parts[1])
+			}
+		}
+		if lk == "cookie" {
+			for _, pair := range strings.Split(v, ";") {
+				if _, val, ok := strings.Cut(pair, "="); ok {
+					val = strings.TrimSpace(val)
+					if len(val) >= 8 {
+						add(val)
+					}
+				}
+			}
+		}
+	}
+	sensitiveVar := func(k string) bool {
+		lk := strings.ToLower(k)
+		return strings.Contains(lk, "token") || strings.Contains(lk, "secret") ||
+			strings.Contains(lk, "key") || strings.Contains(lk, "password") ||
+			strings.Contains(lk, "cookie") || strings.Contains(lk, "auth") ||
+			strings.Contains(lk, "credential") || strings.Contains(lk, "session") ||
+			strings.Contains(lk, "jwt")
+	}
+	if cfg.Sim != nil {
+		for _, v := range cfg.Sim.Secrets {
+			add(v)
+		}
+	}
+	for _, a := range cfg.Actors {
+		add(a.Token)
+		for k, v := range a.Headers {
+			addHeader(k, v)
+		}
+		for k, v := range a.Vars {
+			if sensitiveVar(k) {
+				add(v)
+			}
+		}
+	}
+	for _, s := range cfg.Surfaces {
+		for k, v := range s.Headers {
+			addHeader(k, v)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for s := range seen {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
+	return out
+}
+
+func redactSecrets(msg string, secrets []string) string {
+	for _, s := range secrets {
+		if strings.Contains(msg, s) {
+			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+		}
+	}
+	return reJSONSecretField.ReplaceAllString(msg, `"$1":"[REDACTED]"`)
 }
 
 func moteOptsFromConfig(mc *config.MoteConfig) mote.Options {

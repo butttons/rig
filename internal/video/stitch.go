@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"sync"
 )
 
 const (
@@ -24,9 +23,10 @@ const (
 	SuiteGIFWidth  = 640
 	SuiteGIFHeight = 400
 
-	suiteMP4FPS  = 8
-	slateFrames  = 4  // 4 frames @ 8fps = 500ms
-	slateDelayCS = 50 // 500ms title slate hold in GIF
+	suiteMP4FPS          = 8
+	slateFrames          = 4  // 4 frames @ 8fps = 500ms
+	slateDelayCS         = 50 // 500ms title slate hold in GIF
+	maxStitchedGIFFrames = 600
 )
 
 // Segment holds a single recorded flow/actor clip for stitched suite reels.
@@ -78,79 +78,12 @@ func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 
 	statuses := segmentStatuses(sorted)
 
-	// Pre-render each flow's title slate JPEG (once per flow) and normalize
-	// mobile/non-1280x800 frames in parallel goroutines before starting ffmpeg.
-	type preparedSeg struct {
-		slateBytes []byte
-		frames     [][]byte
-		err        error
-	}
-	prepared := make([]preparedSeg, len(sorted))
-	var prepWG sync.WaitGroup
-	for segIdx, seg := range sorted {
-		prepWG.Add(1)
-		go func(idx int, s Segment) {
-			defer prepWG.Done()
-			var p preparedSeg
-
-			// Encode the flow's title slate JPEG once; reused slateFrames times on write.
-			slate := renderTitleSlate(s, idx, len(sorted), statuses)
-			var encBuf bytes.Buffer
-			if err := jpeg.Encode(&encBuf, slate, &jpeg.Options{Quality: 90}); err != nil {
-				p.err = fmt.Errorf("encode slate: %w", err)
-				prepared[idx] = p
-				return
-			}
-			p.slateBytes = encBuf.Bytes()
-
-			p.frames = make([][]byte, 0, len(s.Frames))
-			var stage *mobileStage
-			for fIdx, f := range s.Frames {
-				cfg, cfgErr := jpeg.DecodeConfig(bytes.NewReader(f.Data))
-				if cfgErr == nil && cfg.Width == SuiteMP4Width && cfg.Height == SuiteMP4Height {
-					// Fast path: full-bleed 1280x800 desktop frame with zero re-encoding.
-					p.frames = append(p.frames, f.Data)
-					continue
-				}
-				src, err := jpeg.Decode(bytes.NewReader(f.Data))
-				if err != nil {
-					p.err = fmt.Errorf("decode %s/%s frame %d: %w", s.Flow, s.Actor, fIdx, err)
-					prepared[idx] = p
-					return
-				}
-				b := src.Bounds()
-				if stage == nil || b.Dx() != stage.srcW || b.Dy() != stage.srcH {
-					frameSeg := s
-					frameSeg.Width = b.Dx()
-					frameSeg.Height = b.Dy()
-					stage = newMobileStage(frameSeg, idx, len(sorted), statuses)
-				}
-				composed := stage.compose(src)
-				var fBuf bytes.Buffer
-				if err := jpeg.Encode(&fBuf, composed, &jpeg.Options{Quality: 85}); err != nil {
-					p.err = fmt.Errorf("re-encode %s/%s frame %d: %w", s.Flow, s.Actor, fIdx, err)
-					prepared[idx] = p
-					return
-				}
-				p.frames = append(p.frames, fBuf.Bytes())
-			}
-			prepared[idx] = p
-		}(segIdx, seg)
-	}
-	prepWG.Wait()
-
-	for _, p := range prepared {
-		if p.err != nil {
-			return StitchStats{}, fmt.Errorf("stitch mp4: %w", p.err)
-		}
-	}
-
 	// Precompute exact chapter timings and total frame count once; reused if
 	// VideoToolbox fails and ffmpeg falls back to libx264.
 	var stats StitchStats
 	stats.Timings = make([]SegmentTiming, 0, len(sorted))
 	totalFrames := 0
-	for segIdx, seg := range sorted {
+	for _, seg := range sorted {
 		startMS := int64(math.Round(float64(totalFrames) / float64(suiteMP4FPS) * 1000.0))
 		stats.Timings = append(stats.Timings, SegmentTiming{
 			Flow:       seg.Flow,
@@ -161,20 +94,56 @@ func StitchMP4(segments []Segment, outPath string) (StitchStats, error) {
 			StartMS:    startMS,
 			DurationMS: seg.DurationMS,
 		})
-		totalFrames += slateFrames + len(prepared[segIdx].frames)
+		totalFrames += slateFrames + len(seg.Frames)
 	}
 	stats.Frames = totalFrames
 	stats.DurationMS = int64(math.Round(float64(stats.Frames) / float64(suiteMP4FPS) * 1000.0))
 
+	// Stream each segment sequentially into ffmpeg stdin so memory stays bounded
+	// to a single normalized frame at a time with zero per-segment goroutine fan-out.
 	err = runFFmpegPipe(ffmpegBin, suiteMP4FPS, "", outPath, func(write func([]byte) error) error {
-		for _, p := range prepared {
+		var slateBuf bytes.Buffer
+		var frameBuf bytes.Buffer
+		for segIdx, seg := range sorted {
+			slateBuf.Reset()
+			slate := renderTitleSlate(seg, segIdx, len(sorted), statuses)
+			if err := jpeg.Encode(&slateBuf, slate, &jpeg.Options{Quality: 90}); err != nil {
+				return fmt.Errorf("encode slate: %w", err)
+			}
+			slateBytes := slateBuf.Bytes()
 			for i := 0; i < slateFrames; i++ {
-				if err := write(p.slateBytes); err != nil {
+				if err := write(slateBytes); err != nil {
 					return err
 				}
 			}
-			for _, fBytes := range p.frames {
-				if err := write(fBytes); err != nil {
+
+			var stage *mobileStage
+			for fIdx, f := range seg.Frames {
+				cfg, cfgErr := jpeg.DecodeConfig(bytes.NewReader(f.Data))
+				if cfgErr == nil && cfg.Width == SuiteMP4Width && cfg.Height == SuiteMP4Height {
+					// Fast path: full-bleed 1280x800 desktop frame with zero re-encoding.
+					if err := write(f.Data); err != nil {
+						return err
+					}
+					continue
+				}
+				src, err := jpeg.Decode(bytes.NewReader(f.Data))
+				if err != nil {
+					return fmt.Errorf("decode %s/%s frame %d: %w", seg.Flow, seg.Actor, fIdx, err)
+				}
+				b := src.Bounds()
+				if stage == nil || b.Dx() != stage.srcW || b.Dy() != stage.srcH {
+					frameSeg := seg
+					frameSeg.Width = b.Dx()
+					frameSeg.Height = b.Dy()
+					stage = newMobileStage(frameSeg, segIdx, len(sorted), statuses)
+				}
+				composed := stage.compose(src)
+				frameBuf.Reset()
+				if err := jpeg.Encode(&frameBuf, composed, &jpeg.Options{Quality: 85}); err != nil {
+					return fmt.Errorf("re-encode %s/%s frame %d: %w", seg.Flow, seg.Actor, fIdx, err)
+				}
+				if err := write(frameBuf.Bytes()); err != nil {
 					return err
 				}
 			}
@@ -216,6 +185,9 @@ func StitchGIF(segments []Segment, outPath string) (StitchStats, error) {
 	}
 
 	for segIdx, seg := range sorted {
+		if stats.Frames >= maxStitchedGIFFrames {
+			break
+		}
 		stats.Timings = append(stats.Timings, SegmentTiming{
 			Flow:       seg.Flow,
 			Actor:      seg.Actor,
@@ -231,6 +203,9 @@ func StitchGIF(segments []Segment, outPath string) (StitchStats, error) {
 
 		var stage *mobileStage
 		for i, f := range seg.Frames {
+			if stats.Frames >= maxStitchedGIFFrames {
+				break
+			}
 			src, err := jpeg.Decode(bytes.NewReader(f.Data))
 			if err != nil {
 				return StitchStats{}, fmt.Errorf("stitch gif: decode %s/%s frame %d: %w", seg.Flow, seg.Actor, i, err)

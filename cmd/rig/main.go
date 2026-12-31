@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/butttons/rig/internal/cdp"
 	"github.com/butttons/rig/internal/config"
+	"github.com/butttons/rig/internal/ext"
 	"github.com/butttons/rig/internal/guide"
 	"github.com/butttons/rig/internal/mote"
 	"github.com/butttons/rig/internal/pgproxy"
@@ -29,7 +31,20 @@ import (
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.8.1"
+const version = "0.9.0"
+
+func handleFlagErr(err error, fix string, next ...string) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	return printCLIError(os.Stderr, err.Error(), fix, next...)
+}
+
+func hasSplitBrainConfig() bool {
+	_, err1 := os.Stat("rig.jsonc")
+	_, err2 := os.Stat(filepath.Join("rig", "rig.jsonc"))
+	return err1 == nil && err2 == nil
+}
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))
@@ -53,6 +68,8 @@ func runCLI(args []string) int {
 		return cmdValidate(args[1:])
 	case "probe":
 		return cmdProbe(args[1:])
+	case "pack":
+		return cmdPack(args[1:])
 	case "doctor":
 		return cmdDoctor(args[1:])
 	case "sim":
@@ -79,7 +96,7 @@ func cmdVersion(args []string) int {
 	fs := flag.NewFlagSet("version", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig version [--json]")
+		return handleFlagErr(err, "rig version [--json]")
 	}
 	info := map[string]string{
 		"name":    "rig",
@@ -101,7 +118,7 @@ func cmdGuide(args []string) int {
 	full := fs.Bool("full", false, "disable head+tail stdout bounding")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig guide [overview|packs|flows|pg-proxy|sim]")
+		return handleFlagErr(err, "rig guide [overview|packs|flows|pg-proxy|sim]")
 	}
 	topic := "overview"
 	if fs.NArg() > 0 {
@@ -123,7 +140,7 @@ func cmdSchema(args []string) int {
 	fs := flag.NewFlagSet("schema", flag.ContinueOnError)
 	full := fs.Bool("full", true, "print full JSON schema")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig schema <config|pack|flow>")
+		return handleFlagErr(err, "rig schema <config|pack|flow>")
 	}
 	if fs.NArg() < 1 {
 		return printCLIError(
@@ -152,17 +169,49 @@ func loadConfigOrDefault(path string) (*config.Config, bool, error) {
 	return cfg, true, nil
 }
 
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+func loadConfigForCLI(fs *flag.FlagSet, path string) (*config.Config, bool, error) {
+	if flagWasSet(fs, "config") {
+		if _, err := os.Stat(path); err != nil {
+			return nil, false, err
+		}
+		cfg, err := config.LoadConfig(path)
+		if err != nil {
+			return nil, true, err
+		}
+		return cfg, true, nil
+	}
+	return loadConfigOrDefault(path)
+}
+
 func cmdValidate(args []string) int {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
 	asJSON := fs.Bool("json", false, "output JSON")
 	full := fs.Bool("full", false, "disable head+tail bounding")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig validate [--config rig.jsonc] [--json]")
+		return handleFlagErr(err, "rig validate [--config rig.jsonc] [--json]")
 	}
 
 	var allErrs []config.ValidationError
-	cfg, hasCfg, err := loadConfigOrDefault(*cfgPath)
+	if hasSplitBrainConfig() {
+		allErrs = append(allErrs, config.ValidationError{
+			File:    "rig.jsonc",
+			Pointer: "/",
+			Message: "split-brain config detected: both ./rig.jsonc and ./rig/rig.jsonc exist",
+			Hint:    "keep a single canonical rig.jsonc at repo root and remove the duplicate",
+		})
+	}
+	cfg, hasCfg, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		allErrs = append(allErrs, config.ValidationError{
 			File:    *cfgPath,
@@ -249,7 +298,7 @@ func cmdDoctor(args []string) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	full := fs.Bool("full", false, "disable head+tail bounding")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig doctor [--config rig.jsonc] [--json]")
+		return handleFlagErr(err, "rig doctor [--config rig.jsonc] [--json]")
 	}
 
 	type check struct {
@@ -262,8 +311,11 @@ func cmdDoctor(args []string) int {
 
 	checks = append(checks, check{Name: "binary", Status: "ok", Detail: fmt.Sprintf("rig %s (%s)", version, runtime.Version())})
 	checks = append(checks, check{Name: "schemas", Status: "ok", Detail: strings.Join(schemas.Names(), ", ")})
+	if hasSplitBrainConfig() {
+		checks = append(checks, check{Name: "split_brain", Status: "warn", Detail: "both ./rig.jsonc and ./rig/rig.jsonc exist; remove the duplicate to avoid drift"})
+	}
 
-	cfg, hasCfg, err := loadConfigOrDefault(*cfgPath)
+	cfg, hasCfg, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		allOK = false
 		checks = append(checks, check{Name: "config", Status: "fail", Detail: err.Error()})
@@ -352,10 +404,10 @@ func cmdSim(args []string) int {
 	listen := fs.String("listen", "", "listen address (default from rig.jsonc or 127.0.0.1:18080)")
 	packsDir := fs.String("packs-dir", "", "local override packs directory")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig sim [--listen 127.0.0.1:18080] | rig sim probe <pack> <METHOD> <path>")
+		return handleFlagErr(err, "rig sim [--listen 127.0.0.1:18080] | rig sim probe <pack> <METHOD> <path>")
 	}
 
-	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect config errors", "rig validate")
 	}
@@ -376,21 +428,31 @@ func cmdSim(args []string) int {
 	}
 	defer eng.Close()
 
-	srv := &http.Server{Addr: cfg.Sim.Listen, Handler: eng}
+	ln, err := net.Listen("tcp", cfg.Sim.Listen)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "rig sim --listen 127.0.0.1:18081")
+	}
+
+	srv := &http.Server{Handler: eng}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	fmt.Fprintf(os.Stdout, "rig sim listening on http://%s (%d packs loaded)\n", cfg.Sim.Listen, len(packList))
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		return printCLIError(os.Stderr, err.Error(), fmt.Sprintf("rig sim --listen 127.0.0.1:18081"))
+	fmt.Fprintf(os.Stdout, "rig sim listening on http://%s (%d packs loaded)\n", ln.Addr().String(), len(packList))
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		stop()
+		<-shutdownDone
+		return printCLIError(os.Stderr, err.Error(), "rig sim --listen 127.0.0.1:18081")
 	}
+	<-shutdownDone
 	return 0
 }
 
@@ -426,7 +488,7 @@ func cmdSimProbe(args []string) int {
 		}
 	}
 	if err := fs.Parse(flagArgs); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig sim probe <pack> <METHOD> <path>")
+		return handleFlagErr(err, "rig sim probe <pack> <METHOD> <path>")
 	}
 	if len(posArgs) < 3 {
 		return printCLIError(
@@ -504,10 +566,10 @@ func cmdUp(args []string) int {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig up [--config rig.jsonc]")
+		return handleFlagErr(err, "rig up [--config rig.jsonc]")
 	}
 
-	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
 	}
@@ -528,6 +590,12 @@ func cmdUp(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	extMgr, err := ext.StartAll(ctx, filepath.Dir(*cfgPath), cfg.Extensions)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "check extensions configuration in rig.jsonc", "rig validate")
+	}
+	defer extMgr.Close()
+
 	mux := http.NewServeMux()
 	if cfg.PgProxy != nil && cfg.PgProxy.Enabled {
 		ttl, _ := cfg.PgProxy.ParsedTTL()
@@ -538,28 +606,42 @@ func cmdUp(args []string) int {
 			FreshMarker:  cfg.PgProxy.FreshMarker,
 		})
 		mux.Handle("/_pg/", proxy.StatsHandler())
+		pgLn, err := net.Listen("tcp", cfg.PgProxy.Listen)
+		if err != nil {
+			return printCLIError(os.Stderr, err.Error(), "check pg_proxy.listen availability with `rig doctor`", "rig doctor")
+		}
 		go func() {
-			if err := proxy.ListenAndServe(ctx); err != nil {
+			if err := proxy.Serve(ctx, pgLn); err != nil {
 				fmt.Fprintf(os.Stderr, "pgproxy error: %v\n", err)
 			}
 		}()
 		fmt.Fprintf(os.Stdout, "rig pg-proxy listening on %s -> %s (ttl=%s fresh_marker=%q)\n",
-			cfg.PgProxy.Listen, cfg.PgProxy.Upstream, ttl, cfg.PgProxy.FreshMarker)
+			pgLn.Addr().String(), cfg.PgProxy.Upstream, ttl, cfg.PgProxy.FreshMarker)
 	}
 	mux.Handle("/", eng)
 
-	srv := &http.Server{Addr: cfg.Sim.Listen, Handler: mux}
+	ln, err := net.Listen("tcp", cfg.Sim.Listen)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "check port availability with `rig doctor`", "rig doctor")
+	}
+
+	srv := &http.Server{Handler: mux}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	fmt.Fprintf(os.Stdout, "rig sim listening on http://%s (%d packs loaded)\n", cfg.Sim.Listen, len(packList))
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	fmt.Fprintf(os.Stdout, "rig sim listening on http://%s (%d packs loaded)\n", ln.Addr().String(), len(packList))
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		stop()
+		<-shutdownDone
 		return printCLIError(os.Stderr, err.Error(), "check port availability with `rig doctor`", "rig doctor")
 	}
+	<-shutdownDone
 	return 0
 }
 
@@ -589,7 +671,7 @@ func cmdRun(args []string) int {
 	asJSON := fs.Bool("json", false, "output JSON report")
 	full := fs.Bool("full", false, "disable head+tail stdout bounding")
 	if err := fs.Parse(normArgs); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig run [--flow <id>] [--actor <actor>] [--record auto|mp4|gif] [--no-stitch] [--per-flow-videos] [--slowmo <ms>] [--json]")
+		return handleFlagErr(err, "rig run [--flow <id>] [--actor <actor>] [--record auto|mp4|gif] [--no-stitch] [--per-flow-videos] [--slowmo <ms>] [--json]")
 	}
 
 	recordVal := strings.TrimSpace(*recordFmt)
@@ -597,7 +679,7 @@ func cmdRun(args []string) int {
 		recordVal = strings.TrimSpace(os.Getenv("RIG_RECORD"))
 	}
 
-	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate`", "rig validate")
 	}
@@ -657,9 +739,26 @@ func cmdRun(args []string) int {
 		runOpts.Sim = eng
 	}
 
-	rep, err := runner.Run(context.Background(), runOpts)
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	extMgr, err := ext.StartAll(runCtx, filepath.Dir(*cfgPath), cfg.Extensions)
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "check extensions configuration in rig.jsonc", "rig validate")
+	}
+	defer extMgr.Close()
+	runOpts.Extensions = extMgr
+
+	rep, err := runner.Run(runCtx, runOpts)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "rig validate")
+	}
+	if (*flowFilter != "" || *actorFilter != "") && rep.Total == 0 {
+		return printCLIError(
+			os.Stderr,
+			fmt.Sprintf("no matrix cases matched --flow=%q --actor=%q", *flowFilter, *actorFilter),
+			"check available flow IDs and actor names in rig.jsonc / flows_dir",
+			"rig validate",
+		)
 	}
 
 	if *asJSON {
@@ -734,7 +833,7 @@ func cmdDiff(args []string) int {
 	asJSON := fs.Bool("json", false, "output JSON report")
 	full := fs.Bool("full", false, "disable head+tail stdout bounding")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig diff [--dir .rig/out] [--open] [--json]")
+		return handleFlagErr(err, "rig diff [--dir .rig/out] [--open] [--json]")
 	}
 
 	rep, err := visual.LoadReport(*outDir)
@@ -821,7 +920,7 @@ func cmdBless(args []string) int {
 		}
 	}
 	if err := fs.Parse(flagArgs); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig bless [filter] [--out .rig/out] [--baselines rig/baselines] [--json]")
+		return handleFlagErr(err, "rig bless [filter] [--out .rig/out] [--baselines rig/baselines] [--json]")
 	}
 	filter := ""
 	if len(posArgs) > 0 {
@@ -853,17 +952,18 @@ func cmdProbe(args []string) int {
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
 	cfgPath := fs.String("config", "rig.jsonc", "path to rig.jsonc")
 	offline := fs.Bool("offline", false, "run offline structural & schema pack checks (default)")
+	spec := fs.Bool("spec", false, "verify packs against their declared OpenAPI 3.0/3.1 spec.source (offline)")
 	live := fs.Bool("live", false, "run read-only live upstream drift checks against simulated packs")
 	asJSON := fs.Bool("json", false, "output structured JSON report")
 	full := fs.Bool("full", false, "disable head+tail stdout bounding")
 	if err := fs.Parse(args); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "rig probe [--config rig.jsonc] [--offline | --live] [--json]")
+		return handleFlagErr(err, "rig probe [--config rig.jsonc] [--offline | --spec | --live] [--json]")
 	}
-	if *offline && *live {
-		return printCLIError(os.Stderr, "--offline and --live are mutually exclusive", "pass either --offline (default) or --live", "rig probe --offline", "rig probe --live")
+	if (*offline || *spec) && *live {
+		return printCLIError(os.Stderr, "--live cannot be combined with --offline or --spec", "pass one of --offline (default), --spec, or --live", "rig probe --offline", "rig probe --spec", "rig probe --live")
 	}
 
-	cfg, _, err := loadConfigOrDefault(*cfgPath)
+	cfg, _, err := loadConfigForCLI(fs, *cfgPath)
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect config errors", "rig validate")
 	}
@@ -873,10 +973,14 @@ func cmdProbe(args []string) int {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate` to inspect pack errors", "rig validate")
 	}
 
-	rep, err := probe.Run(context.Background(), probe.Options{
-		Config: cfg,
-		Packs:  loadedPacks,
-		Live:   *live,
+	probeCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rep, err := probe.Run(probeCtx, probe.Options{
+		Config:  cfg,
+		Packs:   loadedPacks,
+		Live:    *live,
+		Spec:    *spec && !*offline,
+		BaseDir: filepath.Dir(*cfgPath),
 	})
 	if err != nil {
 		return printCLIError(os.Stderr, err.Error(), "run `rig validate` and check probe configuration", "rig validate", "rig guide probe")
@@ -919,13 +1023,20 @@ func cmdProbe(args []string) int {
 	}
 
 	var next []string
-	if rep.Mode == "offline" {
+	switch rep.Mode {
+	case "offline":
 		if rep.OK {
-			next = []string{"rig probe --live", "rig validate", "rig run"}
+			next = []string{"rig probe --spec", "rig probe --live", "rig validate"}
 		} else {
 			next = []string{"rig validate", "rig schema pack", "rig guide probe"}
 		}
-	} else {
+	case "spec":
+		if rep.OK {
+			next = []string{"rig validate", "rig probe --offline"}
+		} else {
+			next = []string{"rig probe --spec --json", "rig pack sync", "rig guide probe"}
+		}
+	default:
 		if rep.OK {
 			next = []string{"rig run", "rig probe --offline"}
 		} else {
@@ -936,5 +1047,74 @@ func cmdProbe(args []string) int {
 	if !rep.OK {
 		return 1
 	}
+	return 0
+}
+
+func cmdPack(args []string) int {
+	if len(args) == 0 {
+		return printCLIError(
+			os.Stderr,
+			"missing pack subcommand",
+			"usage: rig pack sync --from-openapi <spec.json> --name <pack-name> --out <path.jsonc>",
+			"rig pack sync --from-openapi openapi.json --name my-api --out rig/packs/my-api.jsonc",
+			"rig guide packs",
+		)
+	}
+	switch args[0] {
+	case "sync", "generate":
+		return cmdPackSync(args[1:])
+	default:
+		return printCLIError(
+			os.Stderr,
+			fmt.Sprintf("unknown pack subcommand %q", args[0]),
+			"use `rig pack sync` (or `rig pack generate`)",
+			"rig guide packs",
+		)
+	}
+}
+
+func cmdPackSync(args []string) int {
+	fs := flag.NewFlagSet("pack sync", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "optional path to rig.jsonc (defaults to nearest rig.jsonc walking up from --out)")
+	fromOpenAPI := fs.String("from-openapi", "", "path to local OpenAPI 3.0/3.1 JSON spec")
+	name := fs.String("name", "", "generated pack name (lowercase slug)")
+	out := fs.String("out", "", "output .jsonc pack file path")
+	basePath := fs.String("base-path", "", "optional pack base_path prefix to strip from route paths")
+	asJSON := fs.Bool("json", false, "output structured JSON summary")
+	full := fs.Bool("full", false, "disable head+tail stdout bounding")
+	if err := fs.Parse(args); err != nil {
+		return handleFlagErr(err, "rig pack sync --from-openapi <spec.json> --name <pack-name> --out <path.jsonc> [--config rig.jsonc]")
+	}
+	if strings.TrimSpace(*fromOpenAPI) == "" || strings.TrimSpace(*name) == "" || strings.TrimSpace(*out) == "" {
+		return printCLIError(
+			os.Stderr,
+			"missing required flags: --from-openapi, --name, and --out are all required",
+			"example: rig pack sync --from-openapi openapi.json --name my-api --out rig/packs/my-api.jsonc",
+			"rig guide packs",
+		)
+	}
+
+	configDir := ""
+	if strings.TrimSpace(*cfgPath) != "" {
+		configDir = filepath.Dir(*cfgPath)
+	}
+	res, err := probe.SyncPack(probe.SyncPackOptions{
+		SpecPath:  *fromOpenAPI,
+		PackName:  *name,
+		OutPath:   *out,
+		BasePath:  *basePath,
+		ConfigDir: configDir,
+	})
+	if err != nil {
+		return printCLIError(os.Stderr, err.Error(), "check the OpenAPI JSON path, pack name slug, and output path", "rig guide packs")
+	}
+
+	if *asJSON {
+		_ = printJSON(os.Stdout, res, *full)
+		return 0
+	}
+
+	msg := fmt.Sprintf("SYNCED  pack=%s routes=%d sha256=%s out=%s", res.PackName, res.Routes, res.SHA256, res.OutPath)
+	printText(os.Stdout, msg, *full, "rig validate", "rig probe --spec")
 	return 0
 }

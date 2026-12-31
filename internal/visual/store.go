@@ -92,14 +92,20 @@ func NewStore(baselinesDir, outDir string) *Store {
 	}
 }
 
-// Record saves actualPNG to .rig/out/actual/<flow>/<state>.png, compares against
-// rig/baselines/<flow>/<state>.png when present, and records the FrameResult.
+// Record saves actualPNG to .rig/out/actual/<flow>/<state>[--<actor>].png, compares against
+// rig/baselines/<flow>/<state>--<actor>.png (when actor is set) falling back to
+// rig/baselines/<flow>/<state>.png, and records the FrameResult.
 func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants []driver.InvariantFailure, opts DiffOptions) (FrameResult, error) {
 	safeFlow := sanitizeSegment(flow)
 	safeState := sanitizeSegment(state)
-	rel := filepath.Join(safeFlow, safeState+".png")
+	baseRel := filepath.Join(safeFlow, safeState+".png")
+	outRel := baseRel
+	hasActor := strings.TrimSpace(actor) != ""
+	if hasActor {
+		outRel = filepath.Join(safeFlow, safeState+"--"+sanitizeSegment(actor)+".png")
+	}
 
-	actualPath := filepath.Join(s.OutDir, "actual", rel)
+	actualPath := filepath.Join(s.OutDir, "actual", outRel)
 	if err := os.MkdirAll(filepath.Dir(actualPath), 0o755); err != nil {
 		return FrameResult{}, err
 	}
@@ -107,7 +113,23 @@ func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants [
 		return FrameResult{}, err
 	}
 
-	baselinePath := filepath.Join(s.BaselinesDir, rel)
+	baselinePath := filepath.Join(s.BaselinesDir, baseRel)
+	var baseBytes []byte
+	var err error
+	if hasActor {
+		actorBaselinePath := filepath.Join(s.BaselinesDir, outRel)
+		baseBytes, err = os.ReadFile(actorBaselinePath)
+		if err == nil {
+			baselinePath = actorBaselinePath
+		} else if os.IsNotExist(err) {
+			baseBytes, err = os.ReadFile(baselinePath)
+		} else {
+			baselinePath = actorBaselinePath
+		}
+	} else {
+		baseBytes, err = os.ReadFile(baselinePath)
+	}
+
 	fr := FrameResult{
 		Flow:         flow,
 		State:        state,
@@ -117,7 +139,6 @@ func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants [
 		Invariants:   invariants,
 	}
 
-	baseBytes, err := os.ReadFile(baselinePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			fr.Status = "new"
@@ -140,7 +161,7 @@ func (s *Store) Record(flow, state, actor string, actualPNG []byte, invariants [
 				fr.Status = "match"
 			} else {
 				fr.Status = "changed"
-				diffPath := filepath.Join(s.OutDir, "diff", rel)
+				diffPath := filepath.Join(s.OutDir, "diff", outRel)
 				if err := os.MkdirAll(filepath.Dir(diffPath), 0o755); err != nil {
 					return fr, err
 				}
@@ -203,7 +224,10 @@ func (s *Store) BuildReport() *RunReport {
 		if frames[i].Flow != frames[j].Flow {
 			return frames[i].Flow < frames[j].Flow
 		}
-		return frames[i].State < frames[j].State
+		if frames[i].State != frames[j].State {
+			return frames[i].State < frames[j].State
+		}
+		return frames[i].Actor < frames[j].Actor
 	})
 	sort.Slice(videos, func(i, j int) bool {
 		if videos[i].Flow != videos[j].Flow {

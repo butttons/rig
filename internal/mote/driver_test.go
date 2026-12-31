@@ -462,3 +462,34 @@ func TestDriverMobileVerbs(t *testing.T) {
 		}
 	}
 }
+
+func TestDriverAutoSelectsBootedDevice(t *testing.T) {
+	t.Setenv("MOTE_SESSION", "")
+	t.Setenv("RIG_MOTE_DEVICE", "")
+	orig := listBootedIOSDevice
+	t.Cleanup(func() { listBootedIOSDevice = orig })
+	listBootedIOSDevice = func(context.Context) (string, error) {
+		return "BOOTED-UDID-001", nil
+	}
+
+	logPath := filepath.Join(t.TempDir(), "mote.log")
+	pngPath, _ := makeTestPNG(t)
+	bin := writeFakeMote(t, logPath, pngPath, `{"elements":[{"ref":"@e1","text":"Ready"}]}`)
+
+	d, err := New(Options{Bin: bin, Platform: "ios", Device: "booted"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := d.AssertVisible(context.Background(), "Ready"); err != nil {
+		t.Fatalf("AssertVisible: %v", err)
+	}
+	_ = d.Close()
+
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if !strings.Contains(string(logBytes), "lease --platform ios --device BOOTED-UDID-001 ") {
+		t.Fatalf("expected booted UDID in lease args, got:\n%s", string(logBytes))
+	}
+}

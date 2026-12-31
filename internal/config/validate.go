@@ -26,7 +26,10 @@ func (e ValidationError) Error() string {
 var (
 	rePackName  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 	reIdent     = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	reOrderBy   = regexp.MustCompile(`(?i)^[a-z_][a-z0-9_]*(\s+(asc|desc))?(\s*,\s*[a-z_][a-z0-9_]*(\s+(asc|desc))?)*$`)
 	reFlowID    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+	reExtStep   = regexp.MustCompile(`^ext\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+	reSHA256    = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	validOps    = map[string]bool{"select": true, "insert": true, "update": true, "delete": true, "static": true, "sse": true}
 	validMethod = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true, "OPTIONS": true}
 	validSigner = map[string]bool{"hmac-sha256": true, "stripe": true, "meta": true}
@@ -147,6 +150,25 @@ func ValidateConfig(file string, cfg *Config) []ValidationError {
 	for i, pr := range cfg.Probes {
 		errs = append(errs, validateProbeSpec(file, fmt.Sprintf("/probes/%d", i), pr)...)
 	}
+	for name, ext := range cfg.Extensions {
+		ptr := "/extensions/" + escapePointer(name)
+		if !rePackName.MatchString(name) {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: ptr,
+				Message: fmt.Sprintf("invalid extension name %q (must match ^[a-z0-9][a-z0-9_-]*$)", name),
+				Hint:    `use a lowercase slug like "custom-auth" or "audit-log"`,
+			})
+		}
+		if strings.TrimSpace(ext.Command) == "" {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: ptr + "/command",
+				Message: "extension command is required",
+				Hint:    `set "command": "rig-ext-example"`,
+			})
+		}
+	}
 	return errs
 }
 
@@ -217,6 +239,24 @@ func ValidatePack(file string, p *Pack) []ValidationError {
 			Message: fmt.Sprintf("invalid pack name %q (must match ^[a-z0-9][a-z0-9_-]*$)", p.Name),
 			Hint:    `use a lowercase slug like "stripe" or "meta-graph"`,
 		})
+	}
+	if p.Spec != nil {
+		if strings.TrimSpace(p.Spec.Source) == "" {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: "/spec/source",
+				Message: "spec.source is required when spec is specified",
+				Hint:    `set "source": "openapi.json" relative to the pack or config directory`,
+			})
+		}
+		if s := strings.TrimSpace(p.Spec.SHA256); s != "" && !reSHA256.MatchString(s) {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: "/spec/sha256",
+				Message: fmt.Sprintf("invalid spec.sha256 %q (expected 64-character hex SHA-256)", p.Spec.SHA256),
+				Hint:    `compute it with sha256sum or regenerate the pack via rig pack sync`,
+			})
+		}
 	}
 
 	tables := map[string]bool{}
@@ -319,6 +359,14 @@ func ValidatePack(file string, p *Pack) []ValidationError {
 				Hint:    "use a valid HTTP status code between 100 and 599",
 			})
 		}
+		if ob := strings.TrimSpace(r.OrderBy); ob != "" && !reOrderBy.MatchString(ob) {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Pointer: ptr + "/order_by",
+				Message: fmt.Sprintf("invalid order_by expression %q", r.OrderBy),
+				Hint:    `use column identifiers with optional ASC/DESC, e.g. "created_at DESC"`,
+			})
+		}
 		if r.Probe != nil {
 			errs = append(errs, validateProbeSpec(file, ptr+"/probe", *r.Probe)...)
 		}
@@ -383,12 +431,12 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 	}
 	for i, st := range f.Steps {
 		ptr := fmt.Sprintf("/steps/%d", i)
-		if !validStep[st.Kind] {
+		if !validStep[st.Kind] && !reExtStep.MatchString(st.Kind) {
 			errs = append(errs, ValidationError{
 				File:    file,
 				Pointer: ptr + "/kind",
 				Message: fmt.Sprintf("unknown step kind %q", st.Kind),
-				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.*, mote.*, ui.* (see `rig schema flow`)",
+				Hint:    "use one of: sim.seed, sim.fault, sim.webhook, sim.assert_ledger, http, mcp, parity, cdp.*, mote.*, ui.*, ext.<name>.<verb> (see `rig schema flow`)",
 			})
 			continue
 		}
