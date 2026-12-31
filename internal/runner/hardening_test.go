@@ -78,3 +78,58 @@ func TestRunnerExtraSecretsAndMCPInvalidJSON(t *testing.T) {
 		t.Fatalf("expected allowed=false and error on invalid MCP JSON, got allowed=%v err=%v", allowed, err)
 	}
 }
+
+func TestTraceURLQueryParamAndPreTruncationRedaction(t *testing.T) {
+	secrets := []string{"super_secret_spanning_boundary_value"}
+	hdrs := http.Header{}
+	hdrs.Set("Location", "http://127.0.0.1:8080/callback?code=oauth_code_123&token=tok_456&ok=1")
+	redHdrs := RedactHeaders(hdrs, secrets)
+	loc := redHdrs["Location"]
+	if strings.Contains(loc, "oauth_code_123") || strings.Contains(loc, "tok_456") || !strings.Contains(loc, "ok=1") {
+		t.Fatalf("expected Location query params redacted while keeping ok=1, got %q", loc)
+	}
+
+	// Build a body where a secret straddles MaxTraceBodyBytes boundary.
+	prefix := strings.Repeat("a", MaxTraceBodyBytes-10)
+	rawBody := []byte(prefix + secrets[0] + strings.Repeat("b", 64))
+	out := redactAndTruncateBody(rawBody, secrets, MaxTraceBodyBytes)
+	if strings.Contains(out, "super_secret") {
+		t.Fatalf("expected secret redacted BEFORE truncation (no partial prefix leak), got tail %q", out[len(out)-40:])
+	}
+
+	// Verify redactTrace covers URL params in Target, HTTP.URL, and VisualTrace.State.
+	tr := &Trace{
+		Flows: []FlowTrace{
+			{
+				FlowID: "auth",
+				Steps: []StepTrace{
+					{
+						Target: "http://127.0.0.1:8080/cb?access_token=at_1&api_key=ak_2&apikey=ak_3&secret=s_4&password=p_5&sig=s_6&signature=s_7&key=k_8&auth=a_9&keep=yes",
+						HTTP: &HTTPTrace{
+							URL: "http://127.0.0.1:8080/cb?token=t_1&code=c_2&keep=yes",
+						},
+						Visual: &VisualTrace{
+							State: "state-" + secrets[0],
+						},
+					},
+				},
+			},
+		},
+	}
+	redactTrace(tr, secrets)
+	st := tr.Flows[0].Steps[0]
+	for _, leak := range []string{"at_1", "ak_2", "ak_3", "s_4", "p_5", "s_6", "s_7", "k_8", "a_9"} {
+		if strings.Contains(st.Target, leak) {
+			t.Fatalf("query param secret %q leaked in Target: %q", leak, st.Target)
+		}
+	}
+	if !strings.Contains(st.Target, "keep=yes") {
+		t.Fatalf("expected non-secret query param preserved in Target: %q", st.Target)
+	}
+	if strings.Contains(st.HTTP.URL, "t_1") || strings.Contains(st.HTTP.URL, "c_2") || !strings.Contains(st.HTTP.URL, "keep=yes") {
+		t.Fatalf("unexpected redacted HTTP.URL: %q", st.HTTP.URL)
+	}
+	if strings.Contains(st.Visual.State, secrets[0]) || !strings.Contains(st.Visual.State, "[REDACTED]") {
+		t.Fatalf("expected VisualTrace.State redacted, got %q", st.Visual.State)
+	}
+}

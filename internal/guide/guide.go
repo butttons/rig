@@ -24,7 +24,7 @@ Quick Start:
   rig up                                            # start simulator + optional pg-proxy
   rig run --flow <id> --actor <actor>               # run parallel actor x flow matrix
   rig run --record auto [--no-stitch] [--slowmo 150] # record CDP flows + stitched suite reel
-  rig report [--in .rig/out] [--out report.html] [--open] # generate offline HTML trace viewer
+  rig report [--in .rig/out] [--format html|playwright] [--out <path>] [--open] # visual diff HTML or trace.zip
   rig diff [--open]                                 # inspect visual diffs & filmstrip HTML
   rig bless [filter]                                # promote .rig/out/actual -> rig/baselines
 

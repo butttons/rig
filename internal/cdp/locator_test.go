@@ -2,6 +2,7 @@ package cdp
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -168,6 +169,15 @@ func TestSemanticLocatorsAndActionabilityHeadless(t *testing.T) {
   <button id="delayed-en" type="button" disabled onclick="document.getElementById('status').textContent = 'DELAYED_EN_OK'">Enable Me</button>
   <button id="always-disabled" type="button" disabled>Always Disabled</button>
   <button id="always-hidden" type="button" style="display:none">Always Hidden</button>
+  <div style="opacity:0"><button id="opacity-hidden-btn" type="button">Opacity Hidden</button></div>
+
+  <button id="dup-btn-hidden" type="button" style="display:none">Duplicate Action</button>
+  <button id="dup-btn-visible" type="button" onclick="document.getElementById('status').textContent = 'DUP_BTN_OK'">Duplicate Action</button>
+
+  <label for="dup-label-hidden" style="display:none">Dup Field</label>
+  <input id="dup-label-hidden" type="text" style="display:none" />
+  <label for="dup-label-visible">Dup Field</label>
+  <input id="dup-label-visible" type="text" />
 
   <button id="covered-btn" type="button">Covered Action</button>
   <div id="overlay" class="modal-shield"></div>
@@ -185,9 +195,9 @@ func TestSemanticLocatorsAndActionabilityHeadless(t *testing.T) {
     }, 120);
     let dx = 0;
     setInterval(() => {
-      dx = dx === 0 ? 40 : 0;
+      dx = (dx + 5) % 200;
       document.getElementById("moving-btn").style.left = (300 + dx) + "px";
-    }, 20);
+    }, 16);
     const dh = document.getElementById("drag-handle");
     let startX = null;
     dh.addEventListener("mousedown", (e) => { startX = e.clientX; });
@@ -288,6 +298,17 @@ func TestSemanticLocatorsAndActionabilityHeadless(t *testing.T) {
 		t.Fatalf("AssertText drag result: %v", err)
 	}
 
+	// role= and label= prefer visible candidates over earlier hidden duplicates
+	if err := page.Click(ctx, `role=button[name="Duplicate Action"]`); err != nil {
+		t.Fatalf("Click role=button preferring visible duplicate: %v", err)
+	}
+	if err := page.AssertText(ctx, `testid=status-output`, "", "DUP_BTN_OK"); err != nil {
+		t.Fatalf("AssertText after Duplicate Action: %v", err)
+	}
+	if err := page.Fill(ctx, `label="Dup Field"`, "visible-ok"); err != nil {
+		t.Fatalf("Fill label= preferring visible duplicate: %v", err)
+	}
+
 	// Actionability auto-wait: delayed visible + delayed enabled succeed
 	if err := page.Click(ctx, `role=button[name="Reveal Me"]`); err != nil {
 		t.Fatalf("Click delayed visible: %v", err)
@@ -310,6 +331,7 @@ func TestSemanticLocatorsAndActionabilityHeadless(t *testing.T) {
 	}{
 		{name: "not found", selector: `testid=does-not-exist`, wantSub: "element not found"},
 		{name: "hidden", selector: `#always-hidden`, wantSub: "element hidden"},
+		{name: "opacity hidden", selector: `#opacity-hidden-btn`, wantSub: "element hidden"},
 		{name: "disabled", selector: `#always-disabled`, wantSub: "element disabled"},
 		{name: "obscured", selector: `#covered-btn`, wantSub: "element obscured by div#overlay"},
 		{name: "unstable", selector: `#moving-btn`, wantSub: "element still animating/unstable"},
@@ -324,6 +346,9 @@ func TestSemanticLocatorsAndActionabilityHeadless(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), fc.wantSub) {
 				t.Fatalf("Click(%q) error = %q, want substring %q", fc.selector, err.Error(), fc.wantSub)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Click(%q) error = %q, want errors.Is(context.DeadlineExceeded)", fc.selector, err.Error())
 			}
 		})
 	}

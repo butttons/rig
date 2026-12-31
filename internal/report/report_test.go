@@ -1,11 +1,14 @@
 package report
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -313,5 +316,241 @@ func TestRunnerTracePersistenceAndSecretRedaction(t *testing.T) {
 	}
 	if steps[0].HTTP.RespHeaders["Set-Cookie"] != "[REDACTED]" {
 		t.Fatalf("expected Set-Cookie header redacted, got %q", steps[0].HTTP.RespHeaders["Set-Cookie"])
+	}
+}
+
+func TestPathTraversalAndPNGMagicRejected(t *testing.T) {
+	outer := t.TempDir()
+	traceDir := filepath.Join(outer, "sub", "trace")
+	if err := os.MkdirAll(traceDir, 0o755); err != nil {
+		t.Fatalf("mkdir traceDir: %v", err)
+	}
+	outsidePNG := filepath.Join(outer, "secret.png")
+	outsideBytes := writeTinyPNG(t, outsidePNG, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	outsideB64 := base64.StdEncoding.EncodeToString(outsideBytes)
+
+	fakePNG := filepath.Join(traceDir, "fake.png")
+	if err := os.WriteFile(fakePNG, []byte("not a real png file at all"), 0o644); err != nil {
+		t.Fatalf("write fake.png: %v", err)
+	}
+
+	escapeLink := filepath.Join(traceDir, "escape.png")
+	_ = os.Symlink(outsidePNG, escapeLink)
+
+	validPNG := filepath.Join(traceDir, "valid.png")
+	validBytes := writeTinyPNG(t, validPNG, color.RGBA{R: 0, G: 255, B: 0, A: 255})
+	validB64 := base64.StdEncoding.EncodeToString(validBytes)
+
+	tr := &runner.Trace{
+		TotalFlows: 1,
+		Failed:     1,
+		Flows: []runner.FlowTrace{
+			{
+				FlowID: "security",
+				Actor:  "guest",
+				Status: "fail",
+				Steps: []runner.StepTrace{
+					{
+						Index:  0,
+						Verb:   "cdp.screenshot",
+						Status: "fail",
+						Visual: &runner.VisualTrace{
+							State:        "etc-passwd",
+							Status:       "changed",
+							BaselinePath: "/etc/passwd",
+							ActualPath:   "../../secret.png",
+							DiffPath:     fakePNG,
+						},
+					},
+					{
+						Index:  1,
+						Verb:   "cdp.screenshot",
+						Status: "pass",
+						Visual: &runner.VisualTrace{
+							State:        "symlink-and-valid",
+							Status:       "changed",
+							BaselinePath: escapeLink,
+							ActualPath:   validPNG,
+						},
+					},
+				},
+			},
+		},
+	}
+	if _, err := runner.SaveTrace(traceDir, tr); err != nil {
+		t.Fatalf("SaveTrace: %v", err)
+	}
+
+	outHTML := filepath.Join(traceDir, "report.html")
+	if err := Generate(traceDir, outHTML); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	htmlBytes, err := os.ReadFile(outHTML)
+	if err != nil {
+		t.Fatalf("read report.html: %v", err)
+	}
+	html := string(htmlBytes)
+
+	if strings.Contains(html, outsideB64) {
+		t.Fatalf("outside secret.png must NOT be embedded")
+	}
+	if strings.Contains(html, "not a real png") || strings.Contains(html, "bm90IGEgcmVhbCBwbmc") {
+		t.Fatalf("non-PNG fake.png must NOT be embedded")
+	}
+	if strings.Contains(html, "/etc/passwd") {
+		t.Fatalf("/etc/passwd must NOT appear in report output")
+	}
+	if !strings.Contains(html, validB64) {
+		t.Fatalf("valid confined PNG should be embedded")
+	}
+
+	// Playwright trace.zip must enforce the exact same confinement & PNG magic check.
+	outZip := filepath.Join(traceDir, "trace.zip")
+	if err := GeneratePlaywrightTrace(traceDir, outZip); err != nil {
+		t.Fatalf("GeneratePlaywrightTrace: %v", err)
+	}
+	zr, err := zip.OpenReader(outZip)
+	if err != nil {
+		t.Fatalf("open trace.zip: %v", err)
+	}
+	defer zr.Close()
+	pngCount := 0
+	for _, f := range zr.File {
+		if strings.HasPrefix(f.Name, "resources/") && strings.HasSuffix(f.Name, ".png") {
+			pngCount++
+		}
+	}
+	if pngCount != 1 {
+		t.Fatalf("expected exactly 1 valid confined PNG in trace.zip resources, got %d", pngCount)
+	}
+}
+
+func TestGeneratePlaywrightTraceFormat(t *testing.T) {
+	projRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projRoot, "rig.jsonc"), []byte(`{"name":"pw-test"}`), 0o644); err != nil {
+		t.Fatalf("write rig.jsonc: %v", err)
+	}
+	outDir := filepath.Join(projRoot, ".rig", "out")
+	basePNG := filepath.Join(projRoot, "rig", "baselines", "checkout", "pay.png")
+	actualPNG := filepath.Join(outDir, "actual", "pay.png")
+	diffPNG := filepath.Join(outDir, "diff", "pay.png")
+	writeTinyPNG(t, basePNG, color.RGBA{R: 1, G: 2, B: 3, A: 255})
+	writeTinyPNG(t, actualPNG, color.RGBA{R: 4, G: 5, B: 6, A: 255})
+	writeTinyPNG(t, diffPNG, color.RGBA{R: 255, G: 0, B: 255, A: 255})
+
+	tr := &runner.Trace{
+		GeneratedAt: "2026-01-02T03:04:05Z",
+		TotalFlows:  1,
+		Failed:      1,
+		DurationMS:  250,
+		Flows: []runner.FlowTrace{
+			{
+				FlowID:     "checkout",
+				Actor:      "pro_user",
+				Status:     "fail",
+				DurationMS: 250,
+				Steps: []runner.StepTrace{
+					{
+						Index:      0,
+						Name:       "create-order",
+						Verb:       "http",
+						Target:     "http://127.0.0.1:8080/v1/orders",
+						Status:     "pass",
+						DurationMS: 40,
+						HTTP: &runner.HTTPTrace{
+							Method:      "POST",
+							URL:         "http://127.0.0.1:8080/v1/orders",
+							Status:      201,
+							ReqHeaders:  map[string]string{"Content-Type": "application/json"},
+							ReqBody:     `{"amount":100}`,
+							RespHeaders: map[string]string{"Content-Type": "application/json"},
+							RespBody:    `{"id":"ord_1"}`,
+						},
+					},
+					{
+						Index:      1,
+						Name:       "pay",
+						Verb:       "cdp.screenshot",
+						Target:     "checkout/pay",
+						Status:     "fail",
+						DurationMS: 210,
+						Error:      "visual diff changed",
+						Visual: &runner.VisualTrace{
+							State:        "pay",
+							Status:       "changed",
+							BaselinePath: basePNG,
+							ActualPath:   actualPNG,
+							DiffPath:     diffPNG,
+						},
+						Invariants: []driver.InvariantFailure{
+							{Rule: "no-console-error", Message: "uncaught exception", Detail: "app.js:10"},
+						},
+					},
+				},
+			},
+		},
+	}
+	if _, err := runner.SaveTrace(outDir, tr); err != nil {
+		t.Fatalf("SaveTrace: %v", err)
+	}
+
+	zipPath := filepath.Join(outDir, "trace.zip")
+	if err := GeneratePlaywrightTrace(outDir, zipPath); err != nil {
+		t.Fatalf("GeneratePlaywrightTrace: %v", err)
+	}
+
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("open trace.zip: %v", err)
+	}
+	defer zr.Close()
+
+	files := make(map[string][]byte)
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open %s: %v", f.Name, err)
+		}
+		b, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", f.Name, err)
+		}
+		files[f.Name] = b
+	}
+
+	traceNDJSON := strings.TrimSpace(string(files["trace.trace"]))
+	if traceNDJSON == "" {
+		t.Fatalf("expected non-empty trace.trace")
+	}
+	seenTypes := map[string]int{}
+	for _, line := range strings.Split(traceNDJSON, "\n") {
+		var evt map[string]any
+		if err := json.Unmarshal([]byte(line), &evt); err != nil {
+			t.Fatalf("invalid NDJSON line in trace.trace: %v", err)
+		}
+		if typ, ok := evt["type"].(string); ok {
+			seenTypes[typ]++
+		}
+	}
+	for _, want := range []string{"context-options", "before", "after", "screencast-frame", "error"} {
+		if seenTypes[want] == 0 {
+			t.Fatalf("expected event type %q in trace.trace, got %+v", want, seenTypes)
+		}
+	}
+
+	netNDJSON := strings.TrimSpace(string(files["trace.network"]))
+	if netNDJSON == "" {
+		t.Fatalf("expected non-empty trace.network for HTTP step")
+	}
+	var netEvt map[string]any
+	if err := json.Unmarshal([]byte(netNDJSON), &netEvt); err != nil {
+		t.Fatalf("invalid trace.network JSON: %v", err)
+	}
+	if netEvt["type"] != "resource-snapshot" {
+		t.Fatalf("expected resource-snapshot, got %v", netEvt["type"])
+	}
+	if len(files) < 4 {
+		t.Fatalf("expected trace.trace, trace.network, and PNG resources, got %d files", len(files))
 	}
 }

@@ -30,7 +30,7 @@ type Locator struct {
 
 const (
 	defaultActionTimeout = 5 * time.Second
-	stabilityDelayMS     = 50
+	stabilityDelayMS     = 25 // delay between each of the 3 stability samples (~50ms total)
 )
 
 // ParseLocator parses a selector string into a typed Locator.
@@ -283,7 +283,10 @@ const locatorResolverJS = `function(loc) {
 	const isVisible = (el) => {
 		if (!el || el.nodeType !== 1) return false;
 		const cs = getComputedStyle(el);
-		if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) return false;
+		if (cs.display === "none" || cs.visibility === "hidden") return false;
+		for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+			if (parseFloat(getComputedStyle(cur).opacity || "1") === 0) return false;
+		}
 		const r = el.getBoundingClientRect();
 		return r.width > 0 && r.height > 0;
 	};
@@ -392,7 +395,22 @@ const locatorResolverJS = `function(loc) {
 	}
 	if (loc.kind === "label") {
 		const labels = document.querySelectorAll("label");
-		let fallback = null;
+		let exactHidden = null;
+		let subVisible = null;
+		let subHidden = null;
+		const targetNorm = normText(loc.value);
+		const targetLower = targetNorm.toLowerCase();
+		const record = (ctrl, isExact) => {
+			if (isVisible(ctrl)) {
+				if (isExact) return ctrl;
+				if (!subVisible) subVisible = ctrl;
+			} else if (isExact) {
+				if (!exactHidden) exactHidden = ctrl;
+			} else if (!subHidden) {
+				subHidden = ctrl;
+			}
+			return null;
+		};
 		const resolveLabelControl = (lbl) => {
 			const forId = lbl.getAttribute("for");
 			if (forId) {
@@ -408,35 +426,54 @@ const locatorResolverJS = `function(loc) {
 			if (!txt) continue;
 			const ctrl = resolveLabelControl(lbl);
 			if (!ctrl) continue;
-			if (normText(txt).toLowerCase() === normText(loc.value).toLowerCase() && (!loc.exact || normText(txt) === normText(loc.value))) {
-				return ctrl;
-			}
-			if (!fallback && matchesLabel(txt, loc.value, loc.exact)) {
-				fallback = ctrl;
+			const txtNorm = normText(txt);
+			const isExact = txtNorm.toLowerCase() === targetLower && (!loc.exact || txtNorm === targetNorm);
+			if (isExact) {
+				const hit = record(ctrl, true);
+				if (hit) return hit;
+			} else if (matchesLabel(txt, loc.value, loc.exact)) {
+				record(ctrl, false);
 			}
 		}
-		if (fallback) return fallback;
 		const controls = document.querySelectorAll('input, textarea, select, [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"]');
 		for (let i = 0; i < controls.length; i++) {
 			const el = controls[i];
+			let matchedText = null;
 			const ariaLabel = el.getAttribute("aria-label");
-			if (ariaLabel && matchesLabel(ariaLabel, loc.value, loc.exact)) return el;
-			const labelledBy = el.getAttribute("aria-labelledby");
-			if (labelledBy) {
-				const parts = [];
-				for (const id of labelledBy.trim().split(/\s+/)) {
-					const ref = document.getElementById(id);
-					if (ref) {
-						const t = normText(ref.innerText || ref.textContent);
-						if (t) parts.push(t);
+			if (ariaLabel && matchesLabel(ariaLabel, loc.value, loc.exact)) {
+				matchedText = ariaLabel;
+			}
+			if (matchedText === null) {
+				const labelledBy = el.getAttribute("aria-labelledby");
+				if (labelledBy) {
+					const parts = [];
+					for (const id of labelledBy.trim().split(/\s+/)) {
+						const ref = document.getElementById(id);
+						if (ref) {
+							const t = normText(ref.innerText || ref.textContent);
+							if (t) parts.push(t);
+						}
+					}
+					const joined = parts.join(" ");
+					if (parts.length > 0 && matchesLabel(joined, loc.value, loc.exact)) {
+						matchedText = joined;
 					}
 				}
-				if (parts.length > 0 && matchesLabel(parts.join(" "), loc.value, loc.exact)) return el;
 			}
-			const placeholder = el.getAttribute("placeholder");
-			if (placeholder && matchesLabel(placeholder, loc.value, loc.exact)) return el;
+			if (matchedText === null) {
+				const placeholder = el.getAttribute("placeholder");
+				if (placeholder && matchesLabel(placeholder, loc.value, loc.exact)) {
+					matchedText = placeholder;
+				}
+			}
+			if (matchedText !== null) {
+				const txtNorm = normText(matchedText);
+				const isExact = txtNorm.toLowerCase() === targetLower && (!loc.exact || txtNorm === targetNorm);
+				const hit = record(el, isExact);
+				if (hit) return hit;
+			}
 		}
-		return null;
+		return subVisible || exactHidden || subHidden || null;
 	}
 	if (loc.kind === "role") {
 		const role = loc.value;
@@ -456,25 +493,39 @@ const locatorResolverJS = `function(loc) {
 		const query = implicitSel ? (implicitSel + ', [role="' + escRole + '"]') : ('[role="' + escRole + '"]');
 		const candidates = document.querySelectorAll(query);
 		if (!loc.name) {
+			for (let i = 0; i < candidates.length; i++) {
+				if (isVisible(candidates[i])) return candidates[i];
+			}
 			return candidates.length > 0 ? candidates[0] : null;
 		}
 		const targetNorm = normText(loc.name);
 		const targetLower = targetNorm.toLowerCase();
-		let fallback = null;
+		let exactHidden = null;
+		let subVisible = null;
+		let subHidden = null;
 		for (let i = 0; i < candidates.length; i++) {
 			const el = candidates[i];
 			const name = getAccessibleName(el);
 			if (!name) continue;
 			if (loc.exact) {
-				if (name === targetNorm) return el;
+				if (name === targetNorm) {
+					if (isVisible(el)) return el;
+					if (!exactHidden) exactHidden = el;
+				}
 			} else {
-				if (name.toLowerCase() === targetLower) return el;
-				if (!fallback && matchesName(name, loc.name, false)) {
-					fallback = el;
+				if (name.toLowerCase() === targetLower) {
+					if (isVisible(el)) return el;
+					if (!exactHidden) exactHidden = el;
+				} else if (matchesName(name, loc.name, false)) {
+					if (isVisible(el)) {
+						if (!subVisible) subVisible = el;
+					} else if (!subHidden) {
+						subHidden = el;
+					}
 				}
 			}
 		}
-		return fallback;
+		return subVisible || exactHidden || subHidden || null;
 	}
 	return null;
 }`
@@ -500,9 +551,9 @@ type actionabilityResult struct {
 }
 
 // buildActionableJS wraps a locator resolution expression with:
-//  1. Attached & visible check (non-zero rect, display != none, visibility != hidden, opacity != 0)
+//  1. Attached & visible check (non-zero rect, display != none, visibility != hidden, no ancestor opacity == 0)
 //  2. Enabled check (!disabled, aria-disabled !== "true")
-//  3. Stability check (bounding rect unchanged across ~50ms)
+//  3. Stability check (bounding rect unchanged across 3 samples spanning ~50ms)
 //  4. Unobstructed check (scrollIntoView center, elementFromPoint is self, descendant, or wrapping label)
 //
 // When all checks pass, it runs bodyJS with `el`, `rect`, `cx`, `cy` in scope.
@@ -512,8 +563,13 @@ func buildActionableJS(loc Locator, bodyJS string) string {
 		if (!el) return { ok: false, error: "element not found" };
 		%s
 		const cs = getComputedStyle(el);
-		if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) {
+		if (cs.display === "none" || cs.visibility === "hidden") {
 			return { ok: false, error: "element hidden" };
+		}
+		for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+			if (parseFloat(getComputedStyle(cur).opacity || "1") === 0) {
+				return { ok: false, error: "element hidden" };
+			}
 		}
 		const r0 = el.getBoundingClientRect();
 		if (r0.width === 0 || r0.height === 0) {
@@ -526,22 +582,25 @@ func buildActionableJS(loc Locator, bodyJS string) string {
 		const r1 = el.getBoundingClientRect();
 		await new Promise(r => setTimeout(r, %d));
 		const r2 = el.getBoundingClientRect();
-		if (Math.abs(r1.x - r2.x) > 0.5 || Math.abs(r1.y - r2.y) > 0.5 || Math.abs(r1.width - r2.width) > 0.5 || Math.abs(r1.height - r2.height) > 0.5) {
+		await new Promise(r => setTimeout(r, %d));
+		const r3 = el.getBoundingClientRect();
+		const moved = (a, b) => Math.abs(a.x - b.x) > 0.5 || Math.abs(a.y - b.y) > 0.5 || Math.abs(a.width - b.width) > 0.5 || Math.abs(a.height - b.height) > 0.5;
+		if (moved(r1, r2) || moved(r1, r3)) {
 			return { ok: false, error: "element still animating/unstable" };
 		}
-		if (r2.width === 0 || r2.height === 0) {
+		if (r3.width === 0 || r3.height === 0) {
 			return { ok: false, error: "element hidden (zero bounding box)" };
 		}
-		const cx = r2.left + r2.width / 2;
-		const cy = r2.top + r2.height / 2;
+		const cx = r3.left + r3.width / 2;
+		const cy = r3.top + r3.height / 2;
 		const hit = document.elementFromPoint(cx, cy);
 		const isUnobstructed = hit && (hit === el || el.contains(hit) || (hit.tagName === "LABEL" && hit.contains(el)) || (el.closest && el.closest("label") && el.closest("label") === hit));
 		if (!isUnobstructed) {
 			return { ok: false, error: "element obscured by " + describeEl(hit) };
 		}
-		const rect = r2;
+		const rect = r3;
 		%s
-	})()`, loc.ResolveJS(), describeElementJS, stabilityDelayMS, bodyJS)
+	})()`, loc.ResolveJS(), describeElementJS, stabilityDelayMS, stabilityDelayMS, bodyJS)
 }
 
 // waitAndAct polls an actionability-wrapped JS expression until it succeeds or ctx/defaultActionTimeout expires.
@@ -558,19 +617,30 @@ func (p *Page) waitAndAct(ctx context.Context, verb, selector string, bodyJS str
 	}
 
 	var lastErr string
+	timeoutErr := func(cause error) error {
+		if cause == nil {
+			cause = ctx.Err()
+		}
+		if cause == nil {
+			cause = context.DeadlineExceeded
+		}
+		if lastErr == "" {
+			lastErr = "timed out waiting for element"
+		}
+		return fmt.Errorf("%s %q: %s: %w", verb, selector, lastErr, cause)
+	}
+
 	polls := 0
 	for {
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			if lastErr == "" {
-				lastErr = "timed out waiting for element"
-			}
-			return actionabilityResult{}, fmt.Errorf("%s %q: %s", verb, selector, lastErr)
+			return actionabilityResult{}, timeoutErr(nil)
 		}
 
 		evalCtx, cancel := context.WithTimeout(ctx, rem)
 		var res actionabilityResult
 		evalErr := p.evalJSON(evalCtx, expr, &res)
+		evalCtxErr := evalCtx.Err()
 		cancel()
 
 		if evalErr != nil {
@@ -579,20 +649,22 @@ func (p *Page) waitAndAct(ctx context.Context, verb, selector string, bodyJS str
 				return actionabilityResult{}, fmt.Errorf("%s %q: %w", verb, selector, evalErr)
 			}
 			if ctx.Err() != nil {
-				if lastErr != "" {
-					return actionabilityResult{}, fmt.Errorf("%s %q: %s", verb, selector, lastErr)
-				}
-				return actionabilityResult{}, ctx.Err()
+				return actionabilityResult{}, timeoutErr(ctx.Err())
 			}
-			lastErr = evalErr.Error()
+			if evalCtxErr != nil {
+				return actionabilityResult{}, timeoutErr(evalCtxErr)
+			}
+			if lastErr == "" {
+				lastErr = evalErr.Error()
+			}
 		} else if res.OK {
 			return res, nil
 		} else {
 			lastErr = res.Error
 		}
 
-		if time.Now().After(deadline) {
-			return actionabilityResult{}, fmt.Errorf("%s %q: %s", verb, selector, lastErr)
+		if !time.Now().Before(deadline) {
+			return actionabilityResult{}, timeoutErr(nil)
 		}
 
 		polls++
@@ -606,10 +678,7 @@ func (p *Page) waitAndAct(ctx context.Context, verb, selector string, bodyJS str
 		select {
 		case <-time.After(interval):
 		case <-ctx.Done():
-			if lastErr != "" {
-				return actionabilityResult{}, fmt.Errorf("%s %q: %s", verb, selector, lastErr)
-			}
-			return actionabilityResult{}, ctx.Err()
+			return actionabilityResult{}, timeoutErr(ctx.Err())
 		}
 	}
 }

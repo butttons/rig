@@ -177,6 +177,8 @@ func RedactHeaders(h http.Header, secrets []string) map[string]string {
 		joined := strings.Join(h.Values(k), ", ")
 		if isSensitiveHeaderName(k) {
 			out[k] = "[REDACTED]"
+		} else if strings.EqualFold(k, "location") {
+			out[k] = redactSecrets(redactURLQueryParams(joined), secrets)
 		} else {
 			out[k] = redactSecrets(joined, secrets)
 		}
@@ -207,13 +209,7 @@ func redactAndTruncateBody(raw []byte, secrets []string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = MaxTraceBodyBytes
 	}
-	s := string(raw)
-	// Bound before regex replacement to avoid excessive work on huge payloads,
-	// while giving headroom so truncation occurs after redaction when possible.
-	if len(s) > maxBytes*4 {
-		s = s[:maxBytes*4]
-	}
-	s = redactSecrets(s, secrets)
+	s := redactSecrets(string(raw), secrets)
 	if len(s) > maxBytes {
 		return s[:maxBytes] + "... [truncated]"
 	}
@@ -249,6 +245,9 @@ func redactTrace(tr *Trace, secrets []string) {
 				st.Invariants[ii].Message = redactSecrets(st.Invariants[ii].Message, secrets)
 				st.Invariants[ii].Detail = redactSecrets(st.Invariants[ii].Detail, secrets)
 			}
+			if st.Visual != nil {
+				st.Visual.State = redactSecrets(st.Visual.State, secrets)
+			}
 		}
 	}
 }
@@ -261,6 +260,8 @@ func redactHeaderMap(m map[string]string, secrets []string) map[string]string {
 	for k, v := range m {
 		if isSensitiveHeaderName(k) {
 			out[k] = "[REDACTED]"
+		} else if strings.EqualFold(k, "location") {
+			out[k] = redactSecrets(redactURLQueryParams(v), secrets)
 		} else {
 			out[k] = redactSecrets(v, secrets)
 		}

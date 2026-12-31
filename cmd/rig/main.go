@@ -905,11 +905,20 @@ func cmdDiff(args []string) int {
 func cmdReport(args []string) int {
 	fs := flag.NewFlagSet("report", flag.ContinueOnError)
 	inPath := fs.String("in", visual.DefaultOutDir, "input directory or trace.json path")
-	outPath := fs.String("out", "", "output HTML report path (default <in>/report.html)")
+	outPath := fs.String("out", "", "output path (default <in>/report.html or <in>/trace.zip)")
+	format := fs.String("format", "html", "report format: html or playwright")
 	openHTML := fs.Bool("open", false, "open generated report in default browser")
 	embedImages := fs.Bool("embed-images", true, "embed PNG screenshots as base64 data URIs up to size cap")
 	if err := fs.Parse(args); err != nil {
-		return handleFlagErr(err, "rig report [--in .rig/out] [--out .rig/out/report.html] [--embed-images=true] [--open]")
+		return handleFlagErr(err, "rig report [--in .rig/out] [--format html|playwright] [--out <path>] [--embed-images=true] [--open]")
+	}
+
+	fmtMode := strings.ToLower(strings.TrimSpace(*format))
+	if fmtMode == "" {
+		fmtMode = "html"
+	}
+	if fmtMode != "html" && fmtMode != "playwright" {
+		return printCLIError(os.Stderr, fmt.Sprintf("unsupported report format %q", fmtMode), "use --format html or --format playwright", "rig report --format html", "rig report --format playwright")
 	}
 
 	resolvedOut := strings.TrimSpace(*outPath)
@@ -923,14 +932,24 @@ func cmdReport(args []string) int {
 		} else if strings.HasSuffix(strings.ToLower(base), ".json") {
 			base = filepath.Dir(base)
 		}
-		resolvedOut = filepath.Join(base, report.DefaultReportFileName)
+		if fmtMode == "playwright" {
+			resolvedOut = filepath.Join(base, report.DefaultPlaywrightTraceFileName)
+		} else {
+			resolvedOut = filepath.Join(base, report.DefaultReportFileName)
+		}
 	}
 
-	if err := report.GenerateWithOptions(*inPath, resolvedOut, report.Options{EmbedImages: *embedImages}); err != nil {
-		return printCLIError(os.Stderr, err.Error(), "run `rig run` first to generate trace.json", "rig run", "rig guide flows")
+	var genErr error
+	if fmtMode == "playwright" {
+		genErr = report.GeneratePlaywrightTrace(*inPath, resolvedOut)
+	} else {
+		genErr = report.GenerateWithOptions(*inPath, resolvedOut, report.Options{EmbedImages: *embedImages})
+	}
+	if genErr != nil {
+		return printCLIError(os.Stderr, genErr.Error(), "run `rig run` first to generate trace.json", "rig run", "rig guide flows")
 	}
 
-	if *openHTML {
+	if *openHTML && fmtMode == "html" {
 		opener := "open"
 		if runtime.GOOS == "linux" {
 			opener = "xdg-open"

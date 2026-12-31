@@ -158,3 +158,68 @@ func TestExpandPreservesUnknownAndTypes(t *testing.T) {
 		t.Fatalf("ExpandAny mismatch:\n  got:  %#v\n  want: %#v", got, want)
 	}
 }
+
+func TestDSTCalendarDayMath(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("LoadLocation(America/New_York): %v", err)
+	}
+
+	// Spring-forward: 2026-03-08 clocks jump 02:00 -> 03:00 (23-hour day).
+	springBase := time.Date(2026, 3, 7, 23, 30, 0, 0, ny)
+	if got, ok := timeexpr.Eval("today+1d@America/New_York", springBase); !ok || got != "2026-03-08" {
+		t.Fatalf("spring-forward today+1d = (%q, %v), want (\"2026-03-08\", true)", got, ok)
+	}
+	if got, ok := timeexpr.Eval("now_iso+1d@America/New_York", springBase); !ok || got != "2026-03-08T23:30:00-04:00" {
+		t.Fatalf("spring-forward now_iso+1d = (%q, %v), want (\"2026-03-08T23:30:00-04:00\", true)", got, ok)
+	}
+
+	// Fall-back: 2026-11-01 clocks fall back 02:00 -> 01:00 (25-hour day).
+	fallBase := time.Date(2026, 11, 1, 23, 30, 0, 0, ny)
+	if got, ok := timeexpr.Eval("today-1d@America/New_York", fallBase); !ok || got != "2026-10-31" {
+		t.Fatalf("fall-back today-1d = (%q, %v), want (\"2026-10-31\", true)", got, ok)
+	}
+	if got, ok := timeexpr.Eval("now_iso-1d@America/New_York", fallBase); !ok || got != "2026-10-31T23:30:00-04:00" {
+		t.Fatalf("fall-back now_iso-1d = (%q, %v), want (\"2026-10-31T23:30:00-04:00\", true)", got, ok)
+	}
+}
+
+func TestExpandAnyPreservesTypedNil(t *testing.T) {
+	base := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	var nilMap map[string]any
+	if got := timeexpr.ExpandAnyAt(nilMap, base); got != nil {
+		if m, ok := got.(map[string]any); !ok || m != nil {
+			t.Fatalf("ExpandAnyAt(map[string]any(nil)) = %#v, want typed nil map[string]any(nil)", got)
+		}
+	} else {
+		t.Fatalf("ExpandAnyAt(map[string]any(nil)) returned untyped nil, want typed nil map[string]any(nil)")
+	}
+
+	var nilSlice []any
+	if got := timeexpr.ExpandAnyAt(nilSlice, base); got != nil {
+		if s, ok := got.([]any); !ok || s != nil {
+			t.Fatalf("ExpandAnyAt([]any(nil)) = %#v, want typed nil []any(nil)", got)
+		}
+	} else {
+		t.Fatalf("ExpandAnyAt([]any(nil)) returned untyped nil, want typed nil []any(nil)")
+	}
+
+	var nilStrMap map[string]string
+	if got := timeexpr.ExpandAnyAt(nilStrMap, base); got != nil {
+		if m, ok := got.(map[string]string); !ok || m != nil {
+			t.Fatalf("ExpandAnyAt(map[string]string(nil)) = %#v, want typed nil map[string]string(nil)", got)
+		}
+	} else {
+		t.Fatalf("ExpandAnyAt(map[string]string(nil)) returned untyped nil, want typed nil map[string]string(nil)")
+	}
+
+	var nilStrSlice []string
+	if got := timeexpr.ExpandAnyAt(nilStrSlice, base); got != nil {
+		if s, ok := got.([]string); !ok || s != nil {
+			t.Fatalf("ExpandAnyAt([]string(nil)) = %#v, want typed nil []string(nil)", got)
+		}
+	} else {
+		t.Fatalf("ExpandAnyAt([]string(nil)) returned untyped nil, want typed nil []string(nil)")
+	}
+}

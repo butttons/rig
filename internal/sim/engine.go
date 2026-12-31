@@ -866,22 +866,10 @@ func (e *Engine) handlePackRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Strict outbound request_schema validation (catches App -> Pack drift).
 	if len(matched.spec.RequestSchema) > 0 {
-		var reqVal any
-		var invalidJSON bool
-		if len(rawBodyTrimmed) == 0 {
-			reqVal = map[string]any{}
-		} else if err := json.Unmarshal(rawBodyTrimmed, &reqVal); err != nil {
-			invalidJSON = true
-		}
+		reqVal, parseViolation := parseRequestSchemaBody(r.Header.Get("Content-Type"), rawBodyTrimmed)
 		var violations []config.SchemaViolation
-		if invalidJSON {
-			violations = []config.SchemaViolation{{
-				Kind:     "type_mismatch",
-				Path:     "$",
-				Expected: "json",
-				Actual:   "invalid_json",
-				Message:  "$: request body is not valid JSON",
-			}}
+		if parseViolation != nil {
+			violations = []config.SchemaViolation{*parseViolation}
 		} else {
 			violations = config.ValidateJSONSchema("$", matched.spec.RequestSchema, reqVal)
 		}
@@ -1568,6 +1556,48 @@ func decodeSQLValue(colType string, v any) any {
 		return string(b)
 	}
 	return v
+}
+
+func parseRequestSchemaBody(contentType string, rawBodyTrimmed []byte) (any, *config.SchemaViolation) {
+	if len(rawBodyTrimmed) == 0 {
+		return map[string]any{}, nil
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "application/x-www-form-urlencoded") {
+		vals, err := url.ParseQuery(string(rawBodyTrimmed))
+		if err != nil {
+			return nil, &config.SchemaViolation{
+				Kind:     "type_mismatch",
+				Path:     "$",
+				Expected: "form-urlencoded",
+				Actual:   "invalid_form",
+				Message:  "$: request body is not valid application/x-www-form-urlencoded",
+			}
+		}
+		out := make(map[string]any, len(vals))
+		for k, v := range vals {
+			if len(v) == 1 {
+				out[k] = v[0]
+			} else if len(v) > 1 {
+				items := make([]any, len(v))
+				for i, s := range v {
+					items[i] = s
+				}
+				out[k] = items
+			}
+		}
+		return out, nil
+	}
+	var reqVal any
+	if err := json.Unmarshal(rawBodyTrimmed, &reqVal); err != nil {
+		return nil, &config.SchemaViolation{
+			Kind:     "type_mismatch",
+			Path:     "$",
+			Expected: "json",
+			Actual:   "invalid_json",
+			Message:  "$: request body is not valid JSON",
+		}
+	}
+	return reqVal, nil
 }
 
 func parseRequestBody(contentType string, raw []byte) map[string]any {

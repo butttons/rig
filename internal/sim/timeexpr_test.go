@@ -163,3 +163,33 @@ func TestTimeExpressionsInPackResponsesSeedsAndWebhooks(t *testing.T) {
 		t.Fatalf("unexpected webhook payload: %+v", wh)
 	}
 }
+
+func TestEvalValuePreservesUnknownTokens(t *testing.T) {
+	t.Setenv("RIG_NOW", "2026-06-15T12:00:00Z")
+	t.Setenv("RIG_TZ", "UTC")
+
+	ctx := &sim.EvalContext{
+		Params: map[string]string{"id": "ord_1"},
+	}
+
+	// Missing sim-namespace tokens still return (nil, false) / empty string.
+	if val, ok := sim.EvalValue("{{params.missing}}", ctx); ok || val != nil {
+		t.Fatalf("EvalValue({{params.missing}}) = (%#v, %v), want (nil, false)", val, ok)
+	}
+	if val, ok := sim.EvalValue("{{body.missing}}", ctx); ok || val != nil {
+		t.Fatalf("EvalValue({{body.missing}}) = (%#v, %v), want (nil, false)", val, ok)
+	}
+	if val, ok := sim.EvalValue("id={{params.missing}}", ctx); ok || val != "id=" {
+		t.Fatalf("EvalValue(id={{params.missing}}) = (%#v, %v), want (\"id=\", false)", val, ok)
+	}
+
+	// Unknown non-sim tokens and invalid timeexpr tokens are preserved verbatim.
+	for _, tok := range []string{"{{today-2x}}", "{{today+2x}}", "{{req.body.id}}", "{{actor.token}}"} {
+		if val, ok := sim.EvalValue(tok, ctx); !ok || val != tok {
+			t.Errorf("EvalValue(%q) = (%#v, %v), want (%q, true)", tok, val, ok, tok)
+		}
+	}
+	if val, ok := sim.EvalValue("d={{today}} bad={{today-2x}} id={{params.id}}", ctx); !ok || val != "d=2026-06-15 bad={{today-2x}} id=ord_1" {
+		t.Fatalf("mixed EvalValue = (%#v, %v), want (\"d=2026-06-15 bad={{today-2x}} id=ord_1\", true)", val, ok)
+	}
+}

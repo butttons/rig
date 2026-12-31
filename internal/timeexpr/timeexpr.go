@@ -92,24 +92,36 @@ func ExpandAnyAt(v any, base time.Time) any {
 	case string:
 		return ExpandAt(x, base)
 	case map[string]any:
+		if x == nil {
+			return x
+		}
 		out := make(map[string]any, len(x))
 		for k, val := range x {
 			out[k] = ExpandAnyAt(val, base)
 		}
 		return out
 	case map[string]string:
+		if x == nil {
+			return x
+		}
 		out := make(map[string]string, len(x))
 		for k, val := range x {
 			out[k] = ExpandAt(val, base)
 		}
 		return out
 	case []any:
+		if x == nil {
+			return x
+		}
 		out := make([]any, len(x))
 		for i, val := range x {
 			out[i] = ExpandAnyAt(val, base)
 		}
 		return out
 	case []string:
+		if x == nil {
+			return x
+		}
 		out := make([]string, len(x))
 		for i, val := range x {
 			out[i] = ExpandAt(val, base)
@@ -133,10 +145,11 @@ func Eval(expr string, base time.Time) (string, bool) {
 	offsetStr := sub[2]
 	tzName := sub[3]
 
-	var offset time.Duration
+	var days int
+	var subDay time.Duration
 	if offsetStr != "" {
 		var ok bool
-		offset, ok = parseOffset(offsetStr)
+		days, subDay, ok = parseOffset(offsetStr)
 		if !ok {
 			return "", false
 		}
@@ -154,7 +167,13 @@ func Eval(expr string, base time.Time) (string, bool) {
 	if base.IsZero() {
 		base = Now()
 	}
-	t := base.Add(offset).In(loc)
+	t := base.In(loc)
+	if days != 0 {
+		t = t.AddDate(0, 0, days)
+	}
+	if subDay != 0 {
+		t = t.Add(subDay)
+	}
 
 	switch kind {
 	case "today":
@@ -170,11 +189,14 @@ func Eval(expr string, base time.Time) (string, bool) {
 	}
 }
 
-func parseOffset(raw string) (time.Duration, bool) {
-	var total time.Duration
+const maxOffsetDays = math.MaxInt64 / int64(24*time.Hour)
+
+func parseOffset(raw string) (int, time.Duration, bool) {
+	var totalDays int64
+	var totalSubDay time.Duration
 	groups := reOffsetSign.FindAllString(raw, -1)
 	if len(groups) == 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	for _, g := range groups {
 		sign := int64(1)
@@ -185,28 +207,45 @@ func parseOffset(raw string) (time.Duration, bool) {
 		for _, p := range parts {
 			n, err := strconv.ParseInt(p[1], 10, 64)
 			if err != nil {
-				return 0, false
+				return 0, 0, false
 			}
-			unit, ok := unitDuration(p[2])
-			if !ok {
-				return 0, false
+			switch p[2] {
+			case "d", "w":
+				mult := int64(1)
+				if p[2] == "w" {
+					mult = 7
+				}
+				if n > maxOffsetDays/mult {
+					return 0, 0, false
+				}
+				delta := n * mult * sign
+				if (sign > 0 && totalDays > maxOffsetDays-delta) ||
+					(sign < 0 && totalDays < -maxOffsetDays-delta) {
+					return 0, 0, false
+				}
+				totalDays += delta
+			default:
+				unit, ok := subDayUnitDuration(p[2])
+				if !ok {
+					return 0, 0, false
+				}
+				unitInt := int64(unit)
+				if n > math.MaxInt64/unitInt {
+					return 0, 0, false
+				}
+				delta := n * unitInt * sign
+				if (sign > 0 && int64(totalSubDay) > math.MaxInt64-delta) ||
+					(sign < 0 && int64(totalSubDay) < math.MinInt64-delta) {
+					return 0, 0, false
+				}
+				totalSubDay += time.Duration(delta)
 			}
-			unitInt := int64(unit)
-			if n > math.MaxInt64/unitInt {
-				return 0, false
-			}
-			delta := n * unitInt * sign
-			if (sign > 0 && int64(total) > math.MaxInt64-delta) ||
-				(sign < 0 && int64(total) < math.MinInt64-delta) {
-				return 0, false
-			}
-			total += time.Duration(delta)
 		}
 	}
-	return total, true
+	return int(totalDays), totalSubDay, true
 }
 
-func unitDuration(u string) (time.Duration, bool) {
+func subDayUnitDuration(u string) (time.Duration, bool) {
 	switch u {
 	case "ms":
 		return time.Millisecond, true
@@ -216,10 +255,6 @@ func unitDuration(u string) (time.Duration, bool) {
 		return time.Minute, true
 	case "h":
 		return time.Hour, true
-	case "d":
-		return 24 * time.Hour, true
-	case "w":
-		return 7 * 24 * time.Hour, true
 	default:
 		return 0, false
 	}

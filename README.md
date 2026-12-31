@@ -8,16 +8,49 @@
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-Local-first, zero-network verification harness, Hyperdrive-mimicking Postgres caching proxy, SQLite CoW simulator with pure-JSONC API packs, raw Go CDP browser pool with visual diff filmstrip, and generic `mote` mobile driver.
+A local-first, zero-network verification harness for coding agents and the humans reviewing their work.
 
-Everything runs offline over loopback (`127.0.0.1` / `localhost` / `::1`) with zero Node/Playwright overhead and zero external API calls.
+Everything runs offline over loopback (`127.0.0.1` / `localhost` / `::1`): no Node runtime required for tests, no flaky live sandboxes, and no external API calls.
 
-## Why rig
+## Why `rig` exists
 
-- **Catch stale-read-after-write bugs locally:** The wire-level `pgproto3/v2` Postgres proxy mimics Cloudflare Hyperdrive's TTL read cache (and intentionally never invalidates on writes), surfacing stale reads before they hit production.
-- **Zero-network third-party API simulation:** Pure declarative `.jsonc` packs backed by SQLite copy-on-write snapshots give you `<1ms` reset/snapshot/restore isolation across parallel test runs, plus HMAC/Stripe/Meta webhook signing and named fault injection.
-- **Fast browser & mobile visual verification:** Raw Go CDP over RFC 6455 WebSocket runs parallel incognito `BrowserContext`s with automatic layout/runtime invariants and generates a self-contained HTML filmstrip showing only changed or failing frames. Switch `"driver": "mote"` to reuse the same flows (`cdp.*`, `ui.*`, and `mote.*` verbs including `swipe`, `scroll`, `wait_for`, `dismiss_alert`, `button`, and `status_bar`) against iOS and Android simulators, with optional `mask_regions` on screenshot steps to mask live maps, video players, or WebGL canvases during pixel diffing.
-- **Built for coding agents:** Compact piped output when `!isatty(stdout)`, `--json` everywhere, embedded offline `rig guide [topic]`, JSON Schemas via `rig schema`, self-teaching errors with HATEOAS next-command footers, and head+tail bounded stdout (`--full` override).
+In an era where coding agents write the code, agents can also write and maintain accurate black-box simulator packs on demand — if you give them the right tooling. That makes virtually any system (payments, webhooks, third-party APIs, web UIs, native mobile apps) deterministically testable end-to-end without fighting rate limits, expiring sandbox tokens, or network flakiness.
+
+Meanwhile, humans shouldn't have to read thousands of lines of test code to trust a change. `rig` gives humans fast visual proof (`rig report`) of what the agent actually ran and what changed — and full Playwright Trace Viewer drill-down (`rig report --format playwright`) whenever you want to inspect DOM snapshots, network calls, or console logs frame by frame.
+
+## How it works
+
+`rig` is four small pieces sharing one config (`rig.jsonc`):
+
+1. **`rig sim` — Stateful black-box API simulator.** Pure declarative `.jsonc` packs backed by SQLite copy-on-write snapshots (`<1ms` reset/snapshot/restore). Supports JSON and `application/x-www-form-urlencoded` `request_schema` validation (returning `422` on outbound drift), HMAC/Stripe/Meta webhook signing, named fault injection, and a `/_sim/*` control plane.
+2. **`rig run` — Declarative JSONC flow runner.** Runs parallel `actors x flows` across HTTP, MCP, parity checks, raw Go CDP browser automation, native mobile via [`mote`](https://github.com/butttons/mote), and visual baseline diffs — plus an optional Postgres caching proxy (`pg_proxy`) that mimics Hyperdrive's TTL read cache without write invalidation.
+3. **`rig probe` — Drift detection.** Three modes: `--offline` (structural/schema checks), `--spec` (OpenAPI 3.0/3.1 contract verification), and `--live` (read-only JSON key-shape/type comparison against a real sandbox with no PII/secret leakage).
+4. **`rig report` — Visual proof & trace export.** Generates a lean offline HTML visual diff viewer (`Side-by-Side`, `Swipe`, `Diff`, `Onion-Skin`, with a copyable `rig bless` hint), and exports `trace.zip` via `--format playwright` so you can open runs directly in Playwright Trace Viewer.
+
+## What's new in `v0.10.0`
+
+- **Built-in relative date/time expressions:** Use `{{today}}`, `{{now_iso+2h}}`, `{{now_unix}}`, `@TZ` timezone overrides (e.g., `{{today@UTC}}`), and `RIG_NOW` to pin the clock deterministically instead of hardcoding dates that rot.
+- **Semantic/accessible CDP locators + `cdp.drag`:** Target elements with `role=`, `text=`, `label=`, and `testid=` instead of brittle CSS classes. `cdp.click`, `cdp.fill`, and `cdp.drag` wait automatically for actionability before interacting.
+- **`rig report` & Playwright Trace Viewer export:** Lean offline visual diff viewer (`Side-by-Side`, `Swipe`, `Diff`, `Onion-Skin` modes + `rig bless` hint) and `rig report --format playwright` to emit `trace.zip` for full Playwright Trace Viewer inspection.
+- **OpenAPI contract sync:** `rig probe --spec` verifies packs against OpenAPI 3.0/3.1 specs, and `rig pack sync --from-openapi` scaffolds packs directly from OpenAPI output — works cleanly with `ts-rest` (`@ts-rest/open-api`), FastAPI, Hono, `utoipa`, or Zod-to-OpenAPI.
+- **Form-urlencoded `request_schema` validation:** Routes that accept `application/x-www-form-urlencoded` bodies (like `stripe`) validate parsed key/value pairs (single string or multi-value array) against `request_schema` instead of rejecting non-JSON payloads.
+
+## Honest comparison
+
+| Capability | `rig` | Playwright | MSW / WireMock + Jest / Vitest |
+| --- | --- | --- | --- |
+| **Agent experience (AX)** | Built for agents: compact piped output, `--json`, offline `rig guide`, JSON Schemas, bounded stdout, `fix:` error hints | Requires writing/maintaining TypeScript/Python imperative specs; verbose failure logs unless heavily customized | General-purpose test runners; agents must wire fixtures, mock lifecycles, and assertions by hand |
+| **Developer experience (DX)** | Single Go binary, fast offline validation, zero Node dependency for HTTP/sim flows | Best-in-class interactive debugging (`--ui`, codegen, Trace Viewer) and IDE tooling | Familiar ecosystems and rich assertion libraries |
+| **3rd-party simulation** | Stateful SQLite CoW packs (`<1ms` snapshot/restore), webhook signing, faults, strict `request_schema` 422s, `rig probe --spec`/`--live` | Route interception only (stateless mocks unless you build your own store) | WireMock is stateful-ish/heavy; MSW is stateless JS handlers unless you maintain custom in-memory state |
+| **Visual diffs** | Built-in baselines, `mask_regions`, lean offline `rig report` (Side-by-Side, Swipe, Diff, Onion-Skin), `rig bless` | Built-in `toHaveScreenshot` (good, coupled to browser test runner) | Requires extra plugins or external SaaS |
+| **Browser debugging** | Raw Go CDP + automatic runtime/layout invariants; exports `trace.zip` for Playwright Trace Viewer | Native `--ui`, step-through debugger, Trace Viewer, full Shadow DOM / iframe / download ergonomics | Not a browser runner |
+| **Dynamic test logic** | Declarative JSONC only (intentionally limited) | Full Turing-complete TypeScript/Python/Java/.NET | Full Turing-complete JS/TS |
+
+## Caveats & when NOT to use `rig`
+
+1. **Black-box mocks can drift from real APIs.** A passing simulator only proves your app agrees with your pack. Guard against drift with strict `request_schema` on write routes, `rig probe --spec` when an OpenAPI spec exists, and scheduled `rig probe --live` checks against a real sandbox.
+2. **Playwright is still better for complex browser work.** If you need intricate imperative browser logic, deep shadow DOM or cross-origin iframe gymnastics, or interactive human `--ui` debugging, use Playwright directly. `rig` intentionally exports `trace.zip` so it can reuse Playwright's Trace Viewer instead of reinventing it.
+3. **Declarative JSONC is a trade-off.** It intentionally gives up Turing-complete test code in exchange for agent reliability, schema validation, and instant offline checks. If a test needs complex branching, loops, or computation, put it in your unit/integration test runner.
 
 ## Install
 
@@ -83,11 +116,12 @@ rig doctor                                        # <1s environment & config che
 rig validate                                      # validate rig.jsonc, packs, and flows
 rig up                                            # start simulator + optional pg-proxy
 rig run                                           # run parallel actors x flows matrix
-rig diff --open                                   # inspect visual diffs & filmstrip HTML
+rig report --open                                 # lean offline visual diff report
+rig report --format playwright                    # export trace.zip for Playwright Trace Viewer
 rig bless                                         # promote .rig/out/actual -> rig/baselines
 ```
 
-## Built-in Packs
+## Built-in packs
 
 Embedded offline via `//go:embed` and overridable with local files in `./rig/packs/*.jsonc`:
 
@@ -95,51 +129,55 @@ Embedded offline via `//go:embed` and overridable with local files in `./rig/pac
 | --- | --- |
 | `stripe` | Customers, subscriptions CRUD/cancel, checkout, portal, `Stripe-Signature` signer, `fail-next-cancel` fault |
 | `resend` | `POST /emails` stored in SQLite table & outbound call ledger, rate-limit fault |
-| `meta-graph` | FB Pages / IG Business Accounts, OAuth, `subscribed_apps`, menus/ice breakers, media/stories, messages, `X-Hub-Signature-256` signer, `expire-token`/`rate-limit`/`invalid-attachment` faults |
+| `meta-graph` | Pages / IG accounts, OAuth, `subscribed_apps`, menus/ice breakers, media/stories, messages, `X-Hub-Signature-256` signer, `expire-token`/`rate-limit`/`invalid-attachment` faults |
 | `cf-analytics-engine` | `POST /client/v4/accounts/:accountId/analytics_engine/sql` returning seeded rows |
 
-Probe any pack in-process in under a second without starting a server:
+Probe a pack in-process without starting a server:
 
 ```sh
-rig sim probe meta-graph GET /v25.0/me/accounts
 rig sim probe stripe POST /v1/customers --body '{"email":"alice@example.com"}'
+rig sim probe orders POST /v1/orders --body '{"customer_id":"cus_1","amount":500}'
 ```
 
-Every pack is composed from 5 generic primitives: `tables`, `routes` (`select`, `insert`, `update`, `delete`, `static`, `sse`), `signers` (`hmac-sha256`, `stripe`, `meta`), `faults` (once / count / persistent), and JSON Schema validation (`rig schema pack`).
+Or generate a pack directly from an OpenAPI 3.0/3.1 spec:
 
-## CLI Command Reference
+```sh
+rig pack sync --from-openapi openapi.json --name orders --out rig/packs/orders.jsonc
+rig probe --spec
+```
+
+Every pack is built from 5 primitives: `tables`, `routes` (`select`, `insert`, `update`, `delete`, `static`, `sse`), `signers` (`hmac-sha256`, `stripe`, `meta`), `faults` (once / count / persistent), and JSON Schema validation (`rig schema pack`).
+
+## CLI reference
 
 ```text
-rig doctor [flags]                  Fast <1s environment & config preflight
-rig validate [flags]                Validate rig.jsonc, packs, and flows
-rig probe [--offline|--live] [flags] Detect structural or live upstream API drift (read-only)
-rig up [flags]                      Start simulator + optional pg-proxy
-rig sim [flags]                     Start standalone stateful HTTP/SSE/webhook simulator
-rig sim probe <pack> <METHOD> <p>   In-process pack probe (no server required)
-rig run [flags]                     Run parallel actors x flows matrix
-rig diff [flags]                    Summarize visual diffs (--open for diff.html filmstrip)
-rig bless [filter] [flags]          Promote .rig/out/actual/*.png -> rig/baselines/
-rig guide [topic]                   Offline embedded cheat sheets
-rig schema <config|pack|flow>       Print embedded JSON Schema
-rig version [--json]                Print version, Go version, OS, and arch
+rig doctor [flags]                              Fast <1s environment & config preflight
+rig validate [flags]                            Validate rig.jsonc, packs, and flows
+rig probe [--offline | --spec | --live] [flags] Detect structural, OpenAPI, or live API drift
+rig pack sync --from-openapi <spec> ...         Generate a pack from OpenAPI 3.0/3.1
+rig up [flags]                                  Start simulator + optional pg-proxy
+rig sim [flags]                                 Start standalone stateful HTTP/SSE/webhook simulator
+rig sim probe <pack> <METHOD> <path>            In-process pack probe (no server required)
+rig run [flags]                                 Run parallel actors x flows matrix
+rig report [--in ...] [--format playwright]     Generate offline HTML report or trace.zip
+rig diff [flags]                                Summarize visual diffs (--open for diff.html filmstrip)
+rig bless [filter] [flags]                      Promote .rig/out/actual/*.png -> rig/baselines/
+rig guide [topic]                               Offline embedded cheat sheets
+rig schema <config|pack|flow>                   Print embedded JSON Schema
+rig version [--json]                            Print version, Go version, OS, and arch
 ```
 
 Common flags:
 
 - `--config <path>` — Path to `rig.jsonc` (default: `rig.jsonc`)
-- `--listen <addr>` — Simulator listen address (for `rig sim`)
-- `--packs-dir <dir>` — Local override packs directory (for `rig sim`)
+- `--listen <addr>` / `--packs-dir <dir>` — Simulator listen address and local override directory (`rig sim`)
 - `--flow <id>` / `--actor <name>` / `--concurrency <n>` — Filter or tune `rig run`
-- `--record <auto|mp4|gif>` — Record browser flows (`cdp.*` / `ui.*`) via async screencast into a single stitched `.rig/out/videos/suite.<ext>` reel (bare `--record` = `auto`; env `RIG_RECORD`; zero overhead when unset)
-- `--per-flow-videos` — Also encode individual `.rig/out/videos/<flow>--<actor>.<ext>` clips when stitching (default: `false`)
-- `--no-stitch` — Disable automatic stitched `suite.<ext>` reel when `--record` is enabled (emits per-flow clips instead)
-- `--slowmo <ms>` — Optional per-step delay for UI/CDP steps during `rig run` (default: `0`)
-- `--dir <dir>` / `--open` — Visual output directory (default `.rig/out`) and open `diff.html` (`rig diff`)
-- `--out <dir>` / `--baselines <dir>` — Source and destination directories (`rig bless`)
-- `--json` — Full structured JSON output
-- `--full` — Disable head+tail stdout bounding
+- `--record <auto|mp4|gif>` — Record browser flows (`cdp.*` / `ui.*`) into a stitched `.rig/out/videos/suite.<ext>` reel (env `RIG_RECORD`; zero overhead when unset)
+- `--per-flow-videos` / `--no-stitch` — Emit individual flow clips instead of (or alongside) the suite reel
+- `--slowmo <ms>` — Per-step delay for UI/CDP steps during `rig run`
+- `--json` / `--full` — Machine-readable JSON output; disable head+tail stdout bounding
 
-### Simulator Control Plane (`/_sim/*`)
+### Simulator control plane (`/_sim/*`)
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -152,38 +190,29 @@ Common flags:
 | `GET /_sim/ledger` | Inspect outbound calls (`?pack=&method=&path=`) |
 | `GET /_sim/packs` | List loaded packs and faults |
 
-Use `X-Rig-Namespace: <ns>` to isolate simulator state, faults, and ledger per namespace.
-
-## Agent Ergonomics
-
-`rig` is designed for both humans and autonomous coding agents:
-
-- **Offline guides:** `rig guide [overview|packs|flows|cdp|mote|pg-proxy|sim]` prints embedded documentation with no network access.
-- **Embedded schemas:** `rig schema <config|pack|flow>` emits full JSON Schemas for editor completion and strict validation.
-- **Compact piped output + `--json`:** Automatically switches to terse output when stdout is not a TTY; pass `--json` for machine-readable reports.
-- **Bounded stdout:** Head+tail line truncation protects agent context windows by default; pass `--full` to disable.
-- **Self-teaching errors:** Failures print exact runnable fix commands (`fix: ...`) to stderr.
-- **Universal browser invariants:** `cdp.visit` and `cdp.check_invariants` automatically check `no-console-error`, `no-5xx`, `no-external-request`, `no-network-error`, `no-horizontal-overflow`, `popovers-in-viewport`, and `no-blank-screen` (opt out per step via `ignore_invariants`).
-- **Race-free network synchronization:** `cdp.wait_for_response` matches buffered and in-flight `Network.responseReceived` + `Network.loadingFinished` events by `url_pattern` (glob or substring), optional `method`, and `status` so assertions run strictly post-hydration.
+Pass `X-Rig-Namespace: <ns>` to isolate simulator state, faults, and ledger per namespace.
 
 ## Architecture
 
 | Package | Responsibility |
 | --- | --- |
-| `cmd/rig` | CLI entrypoint (`up`, `run`, `sim`, `validate`, `doctor`, `diff`, `bless`, `guide`, `schema`, `version`) and output bounding |
+| `cmd/rig` | CLI entrypoint, subcommands, compact/JSON/bounded stdout, and `fix:` error formatting |
 | `internal/jsonc` | Comment & trailing-comma stripping JSONC parser with line/col diagnostics |
 | `internal/config` | Typed structs and strict JSON-pointer validation for `rig.jsonc`, packs, and flows |
 | `schemas/` | Embedded JSON Schemas (`config.schema.json`, `pack.schema.json`, `flow.schema.json`) |
-| `internal/pgproxy` | Wire-level `pgproto3/v2` Postgres proxy (Simple + Extended Query), TTL read cache with no write invalidation, `fresh_marker` bypass, `/_pg/stats` |
-| `internal/sim` | SQLite-backed HTTP/SSE/Webhook simulator, CoW snapshots, HMAC/Stripe/Meta signers, and `/_sim/*` control plane |
+| `internal/pgproxy` | Wire-level `pgproto3/v2` Postgres proxy (Simple + Extended Query), TTL read cache without write invalidation, `fresh_marker` bypass, `/_pg/stats` |
+| `internal/probe` | Drift detection (`--offline`, `--spec` OpenAPI contract sync/verify, `--live` read-only shape diff) |
+| `internal/sim` | SQLite-backed HTTP/SSE/Webhook simulator, CoW snapshots, JSON & form-urlencoded `request_schema` checks, signers, and `/_sim/*` control plane |
+| `internal/timeexpr` | Deterministic relative date/time expressions (`{{today}}`, `{{now_iso+2h}}`, `{{now_unix}}`, `@TZ`, `RIG_NOW`) |
 | `packs/` | Embedded declarative `.jsonc` packs (`stripe`, `resend`, `meta-graph`, `cf-analytics-engine`) |
-| `internal/runner` | Parallel `actors x flows` matrix runner with `<1ms` snapshot/restore isolation, `http`/`mcp`/`parity`/`cdp`/`sim.*` steps, and root-cause clustering |
-| `internal/cdp` | Raw Go CDP client over RFC 6455 WebSocket with incognito `BrowserContext` isolation, async screencast recording, and Chrome discovery (`RIG_CHROME_BIN`) |
-| `internal/video` | Zero-temp-file MJPEG-to-MP4 (`ffmpeg` stdin pipe, `h264_videotoolbox` on macOS with `libx264 -preset ultrafast` fallback), pure-Go animated GIF encoder, parallel frame prep, cached title slates, and mixed-viewport suite reel stitching |
-| `internal/driver` | Shared `UIDriver` interface implemented by `internal/cdp` and `internal/mote` |
-| `internal/mote` | Optional mobile simulator driver shelling out to `mote` (`RIG_MOTE_BIN`, `MOTE_SESSION`, `RIG_MOTE_DEVICE`) for iOS & Android |
-| `internal/visual` | PNG diffing, baseline store, and self-contained `.rig/out/diff.html` filmstrip generator |
-| `internal/guide` | Offline embedded documentation for `rig guide [topic]` |
+| `internal/runner` | Parallel `actors x flows` matrix runner with `<1ms` snapshot/restore isolation, `serial` flows, `http`/`mcp`/`parity`/`cdp`/`sim.*` steps, and root-cause clustering |
+| `internal/cdp` | Raw Go CDP client over RFC 6455 WebSocket, semantic locators (`role=`, `text=`, `label=`, `testid=`), actionability auto-wait, `cdp.drag`, invariants, and screencast capture |
+| `internal/driver` | Shared `UIDriver` / `BrowserDriver` / `MobileDriver` interfaces |
+| `internal/mote` | Optional mobile simulator driver wrapping `mote` (`RIG_MOTE_BIN`, `MOTE_SESSION`, `RIG_MOTE_DEVICE`) |
+| `internal/video` | MJPEG-to-MP4 (`ffmpeg` stdin pipe, `h264_videotoolbox` / `libx264`) and pure-Go GIF suite stitching |
+| `internal/visual` | PNG diffing with `mask_regions`, baseline store, and `.rig/out/diff.html` filmstrip builder |
+| `internal/report` | Lean offline HTML visual diff report and Playwright `trace.zip` exporter |
+| `internal/guide` | Embedded offline documentation for `rig guide [topic]` |
 
 ## Development
 

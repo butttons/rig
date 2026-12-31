@@ -180,6 +180,24 @@ func TestCLIReportFlags(t *testing.T) {
 		t.Fatalf("expected default report.html next to trace.json: %v", err)
 	}
 
+	// Playwright trace export with default <in>/trace.zip and explicit --out.
+	if code := runCLI([]string{"report", "--in", tmp, "--format", "playwright"}); code != 0 {
+		t.Fatalf("report --format playwright exited %d, want 0", code)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "trace.zip")); err != nil {
+		t.Fatalf("expected default trace.zip in --in dir: %v", err)
+	}
+	customZip := filepath.Join(tmp, "custom.zip")
+	if code := runCLI([]string{"report", "--in", tracePath, "--format", "playwright", "--out", customZip}); code != 0 {
+		t.Fatalf("report --format playwright --out exited %d, want 0", code)
+	}
+	if _, err := os.Stat(customZip); err != nil {
+		t.Fatalf("expected custom.zip: %v", err)
+	}
+	if code := runCLI([]string{"report", "--in", tmp, "--format", "invalid"}); code == 0 {
+		t.Fatalf("expected non-zero exit for invalid --format")
+	}
+
 	// Missing trace must fail cleanly.
 	if code := runCLI([]string{"report", "--in", filepath.Join(tmp, "missing-dir")}); code == 0 {
 		t.Fatalf("expected non-zero exit for missing trace")

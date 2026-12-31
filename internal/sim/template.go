@@ -102,6 +102,23 @@ func lookupNested(m map[string]any, path []string) (any, bool) {
 	return cur, true
 }
 
+func isSimExpr(expr string) bool {
+	switch expr {
+	case "uuid", "now", "unix", "row", "rows", "rows_count":
+		return true
+	}
+	root, _, ok := strings.Cut(expr, ".")
+	if !ok {
+		return false
+	}
+	switch root {
+	case "params", "query", "headers", "body", "row":
+		return true
+	default:
+		return false
+	}
+}
+
 // EvalValue recursively evaluates templates inside strings, maps, and slices.
 // If a string is a single exact placeholder (e.g. "{{rows}}" or "{{body.metadata}}"),
 // it returns the resolved Go value directly (preserving arrays, objects, ints, bools).
@@ -124,26 +141,38 @@ func EvalValue(v any, ctx *EvalContext) (any, bool) {
 			if tv, ok := timeexpr.Eval(expr, baseNow); ok {
 				return tv, true
 			}
-			return nil, false
+			if isSimExpr(expr) {
+				return nil, false
+			}
+			return x, true
 		}
 		expanded := timeexpr.ExpandAt(x, baseNow)
 		if !strings.Contains(expanded, "{{") {
 			return expanded, true
 		}
 		anyMatched := false
+		anyMissingSim := false
 		out := rePlaceholder.ReplaceAllStringFunc(expanded, func(m string) string {
 			sub := rePlaceholder.FindStringSubmatch(m)
 			if len(sub) < 2 {
 				return m
 			}
-			val, ok := ctx.Lookup(sub[1])
-			if !ok || val == nil {
+			expr := sub[1]
+			val, ok := ctx.Lookup(expr)
+			if !ok {
+				if isSimExpr(expr) {
+					anyMissingSim = true
+					return ""
+				}
+				return m
+			}
+			if val == nil {
 				return ""
 			}
 			anyMatched = true
 			return stringify(val)
 		})
-		return out, anyMatched || !rePlaceholder.MatchString(expanded)
+		return out, anyMatched || !anyMissingSim
 
 	case map[string]any:
 		res := make(map[string]any, len(x))

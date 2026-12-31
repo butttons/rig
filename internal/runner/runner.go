@@ -937,19 +937,20 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			return err
 		}
 		if trace != nil {
+			secrets := collectSecrets(cfg)
 			method := strings.ToUpper(step.Method)
 			if method == "" {
 				method = http.MethodGet
 			}
-			trace.Target = reqURL
+			trace.Target = redactURLQueryParams(reqURL)
 			trace.HTTP = &HTTPTrace{
 				Method:      method,
-				URL:         reqURL,
+				URL:         redactURLQueryParams(reqURL),
 				Status:      status,
-				ReqHeaders:  RedactHeaders(reqHdrs, nil),
-				ReqBody:     redactAndTruncateBody(reqBody, nil, MaxTraceBodyBytes),
-				RespHeaders: RedactHeaders(hdrs, nil),
-				RespBody:    redactAndTruncateBody(body, nil, MaxTraceBodyBytes),
+				ReqHeaders:  RedactHeaders(reqHdrs, secrets),
+				ReqBody:     redactAndTruncateBody(reqBody, secrets, MaxTraceBodyBytes),
+				RespHeaders: RedactHeaders(hdrs, secrets),
+				RespBody:    redactAndTruncateBody(body, secrets, MaxTraceBodyBytes),
 			}
 		}
 		expErr := checkExpect(step.Expect, status, hdrs, body)
@@ -968,6 +969,7 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			return err
 		}
 		if trace != nil {
+			secrets := collectSecrets(cfg)
 			reqBytes, _ := json.Marshal(renderActorMap(step.Arguments, actorName, actor))
 			surfURL := ""
 			if surf, ok := cfg.Surfaces[step.Surface]; ok {
@@ -975,10 +977,10 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			}
 			trace.HTTP = &HTTPTrace{
 				Method:   http.MethodPost,
-				URL:      surfURL,
+				URL:      redactURLQueryParams(surfURL),
 				Status:   status,
-				ReqBody:  redactAndTruncateBody(reqBytes, nil, MaxTraceBodyBytes),
-				RespBody: redactAndTruncateBody(body, nil, MaxTraceBodyBytes),
+				ReqBody:  redactAndTruncateBody(reqBytes, secrets, MaxTraceBodyBytes),
+				RespBody: redactAndTruncateBody(body, secrets, MaxTraceBodyBytes),
 			}
 		}
 		if step.Expect != nil && step.Expect.Allow != nil && allowed != *step.Expect.Allow {
@@ -1873,6 +1875,15 @@ func annotateConnRefused(surface string, err error) error {
 
 var reJSONSecretField = regexp.MustCompile(`(?i)"([^"]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization|cookie|jwt|session)[^"]*)"\s*:\s*"([^"]+)"`)
 
+var reURLSecretParam = regexp.MustCompile(`(?i)([?&;](?:access_token|api_key|apikey|token|secret|password|code|sig|signature|key|auth)=)([^&#;\s"']+)`)
+
+func redactURLQueryParams(s string) string {
+	if s == "" {
+		return s
+	}
+	return reURLSecretParam.ReplaceAllString(s, "${1}[REDACTED]")
+}
+
 func collectSecrets(cfg *config.Config) []string {
 	if cfg == nil {
 		return nil
@@ -1949,6 +1960,7 @@ func redactSecrets(msg string, secrets []string) string {
 			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
 		}
 	}
+	msg = reURLSecretParam.ReplaceAllString(msg, "${1}[REDACTED]")
 	return reJSONSecretField.ReplaceAllString(msg, `"$1":"[REDACTED]"`)
 }
 
