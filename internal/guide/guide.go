@@ -230,13 +230,13 @@ Engine:
 
 Browser Verbs (BrowserDriver):
   - cdp.visit          Navigate + run universal invariants
-  - cdp.click          Click CSS selector
-  - cdp.fill           Fill input/textarea + fire input/change
+  - cdp.click          Click selector (with actionability auto-wait)
+  - cdp.fill           Fill input/textarea + fire input/change (with actionability auto-wait)
   - cdp.press_key      Key event (Escape, Enter, Arrow*, Tab, Backspace, char) + modifiers
   - cdp.upload_file    Attach local files to <input type="file">
   - cdp.emulate_media  Emulate reduced_motion, color_scheme, and/or screen|print media
   - cdp.hover          Dispatch mouseMoved to element center
-  - cdp.drag           Dispatch mousePressed, interpolated mouseMoved steps by (dx, dy), and mouseReleased
+  - cdp.drag           Wait until actionable, then drag element center by (dx, dy)
   - cdp.select_option  Choose <select> option by value or label text
   - cdp.wait_for       Poll selector/text until visible (default), hidden, or attached
   - cdp.wait_for_response Wait for matching Network.responseReceived + loadingFinished (url_pattern, optional method/status/allow_error_status/since/timeout_ms)
@@ -247,6 +247,26 @@ Browser Verbs (BrowserDriver):
   - cdp.expect_visible Assert selector is rendered & visible
   - cdp.check_invariants Run layout & runtime invariants
   - cdp.screenshot     Capture PNG & diff against rig/baselines/<flow>/<state>.png (supports masks / mask_regions)
+
+Semantic Locators (all selector-accepting cdp.* verbs):
+  - role=<ariaRole>                    e.g. role=button, role=dialog, role=heading
+  - role=<ariaRole>[name="..."]        accessible name filter (double/single quotes or unquoted);
+                                       optional exact=true flag for case-sensitive exact trimmed match
+  - text=... / text="..."              visible leaf/smallest match (unquoted: case-insensitive substring;
+                                       quoted: exact trimmed match)
+  - label=... / label="..."            associated control via <label for>, wrapping <label>, aria-label,
+                                       aria-labelledby, or placeholder
+  - testid=...                         [data-testid="..."] (properly escaped)
+  - css=... or raw CSS selector        100% backwards-compatible standard document.querySelector(...)
+
+Actionability Auto-Wait (cdp.click, cdp.fill, cdp.drag):
+  Polls until context deadline (default 5s) for the element to be:
+    1. Attached & visible (non-zero rect, display != none, visibility != hidden, opacity != 0)
+    2. Enabled (not :disabled and aria-disabled != "true")
+    3. Stable (bounding rect unchanged across ~50ms)
+    4. Unobstructed at its center point (after scrollIntoView)
+  On timeout, returns the specific failure reason (element not found, element hidden,
+  element disabled, element still animating/unstable, or element obscured by <tag#id.class>).
 
 Universal Invariants (checked automatically on cdp.visit & cdp.check_invariants; opt out per step via ignore_invariants):
   - no-console-error      zero Runtime.exceptionThrown / console.error
