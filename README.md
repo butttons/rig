@@ -14,9 +14,8 @@ Everything runs offline over loopback (`127.0.0.1` / `localhost` / `::1`): no No
 
 ## Why `rig` exists
 
-In an era where coding agents write the code, agents can also write and maintain accurate black-box simulator packs on demand — if you give them the right tooling. That makes virtually any system (payments, webhooks, third-party APIs, web UIs, native mobile apps) deterministically testable end-to-end without fighting rate limits, expiring sandbox tokens, or network flakiness.
-
-Meanwhile, humans shouldn't have to read thousands of lines of test code to trust a change. `rig` gives humans fast visual proof (`rig report`) of what the agent actually ran and what changed — and full Playwright Trace Viewer drill-down (`rig report --format playwright`) whenever you want to inspect DOM snapshots, network calls, or console logs frame by frame.
+Agents already write the code, so with the right tooling they can write and maintain black-box mocks for any dependency too.
+`rig` runs those tests offline and gives humans quick visual proof (`rig report`) — or a Playwright `trace.zip` when you want to dig deeper.
 
 ## How it works
 
