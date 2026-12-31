@@ -1,6 +1,7 @@
 package sim_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -318,6 +319,123 @@ func TestProxyEndToEndHTTPSAndHTTP(t *testing.T) {
 	}
 	if !strings.Contains(string(plainBlockedBody), "rig_proxy_blocked_host") {
 		t.Fatalf("expected rig_proxy_blocked_host, got %s", plainBlockedBody)
+	}
+}
+
+func TestProxyRejectsSNIMismatchAndInnerHostMismatch(t *testing.T) {
+	eng, err := sim.NewEngine([]*config.Pack{
+		stripeProxyTestPack(),
+		resendProxyTestPack(),
+	}, nil)
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+	defer eng.Close()
+
+	caPath := filepath.Join(t.TempDir(), ".rig", "ca.pem")
+	proxy, err := sim.NewProxy(eng, sim.ProxyOptions{
+		ListenAddr: "127.0.0.1:0",
+		CACertPath: caPath,
+	})
+	if err != nil {
+		t.Fatalf("new proxy: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := proxy.Serve(ln); err != nil {
+			t.Errorf("proxy serve: %v", err)
+		}
+	}()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = proxy.Shutdown(ctx)
+		<-done
+	}()
+
+	caPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatalf("read ca.pem: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		t.Fatalf("append CA cert to pool failed")
+	}
+
+	// 1. SNI mismatch during CONNECT must fail the TLS handshake.
+	raw1, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy for SNI test: %v", err)
+	}
+	defer raw1.Close()
+	if _, err := io.WriteString(raw1, "CONNECT api.stripe.com:443 HTTP/1.1\r\nHost: api.stripe.com:443\r\n\r\n"); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br1 := bufio.NewReader(raw1)
+	resp1, err := http.ReadResponse(br1, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status=%d, want 200", resp1.StatusCode)
+	}
+	sniConn := tls.Client(raw1, &tls.Config{
+		ServerName: "evil.example.com",
+		RootCAs:    pool,
+	})
+	_ = sniConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := sniConn.Handshake(); err == nil {
+		_ = sniConn.Close()
+		t.Fatalf("expected TLS handshake failure when SNI evil.example.com != CONNECT host api.stripe.com")
+	}
+	_ = sniConn.Close()
+
+	// 2. Inner HTTP Host mismatch inside a CONNECT tunnel must return 403 rig_proxy_host_mismatch.
+	raw2, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy for host mismatch test: %v", err)
+	}
+	defer raw2.Close()
+	if _, err := io.WriteString(raw2, "CONNECT api.stripe.com:443 HTTP/1.1\r\nHost: api.stripe.com:443\r\n\r\n"); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br2 := bufio.NewReader(raw2)
+	resp2, err := http.ReadResponse(br2, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status=%d, want 200", resp2.StatusCode)
+	}
+	tlsConn := tls.Client(raw2, &tls.Config{
+		ServerName: "api.stripe.com",
+		RootCAs:    pool,
+	})
+	defer tlsConn.Close()
+	_ = tlsConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("TLS handshake for valid CONNECT host failed: %v", err)
+	}
+	if _, err := io.WriteString(tlsConn, "GET /v1/customers HTTP/1.1\r\nHost: api.resend.com\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("write mismatched inner request: %v", err)
+	}
+	innerResp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read mismatched inner response: %v", err)
+	}
+	innerBody, _ := io.ReadAll(innerResp.Body)
+	_ = innerResp.Body.Close()
+	if innerResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("inner host mismatch status=%d body=%s, want 403", innerResp.StatusCode, innerBody)
+	}
+	if !strings.Contains(string(innerBody), "rig_proxy_host_mismatch") {
+		t.Fatalf("expected rig_proxy_host_mismatch in body, got %s", innerBody)
 	}
 }
 

@@ -125,6 +125,8 @@ func NewProxy(eng *Engine, opts ProxyOptions) (*Proxy, error) {
 	p.srv = &http.Server{
 		Handler:           p,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	return p, nil
 }
@@ -248,7 +250,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawConn, _, err := hj.Hijack()
+	rawConn, brw, err := hj.Hijack()
 	if err != nil {
 		return
 	}
@@ -258,19 +260,23 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var conn net.Conn = rawConn
+	if brw != nil && brw.Reader.Buffered() > 0 {
+		conn = &bufferedConn{Conn: rawConn, r: brw.Reader}
+	}
+
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			certHost := normalizeProxyHost(hello.ServerName)
-			if certHost == "" {
-				certHost = host
+			if hello.ServerName != "" && normalizeProxyHost(hello.ServerName) != host {
+				return nil, fmt.Errorf("TLS SNI %q does not match CONNECT host %q", hello.ServerName, host)
 			}
-			return p.leafCertificate(certHost)
+			return p.leafCertificate(host)
 		},
 	}
 
-	tlsConn := tls.Server(rawConn, tlsCfg)
+	tlsConn := tls.Server(conn, tlsCfg)
 	p.trackConn(tlsConn)
 	p.wg.Add(1)
 	go func() {
@@ -300,31 +306,23 @@ func (p *Proxy) serveTunnel(conn *tls.Conn, host, packName string) {
 			return
 		}
 
-		// Disallow mismatched Host header re-routing inside a tunnel.
-		reqHost := host
+		// Reject mismatched Host headers inside a CONNECT tunnel rather than re-routing.
 		if req.Host != "" {
-			if nh := normalizeProxyHost(req.Host); nh != "" {
-				reqHost = nh
+			if reqHost := normalizeProxyHost(req.Host); reqHost != host {
+				rw := newBufferedResponseWriter()
+				writeHostMismatchJSON(rw, host, reqHost)
+				rw.closeConn = true
+				_ = conn.SetWriteDeadline(time.Now().Add(proxyWriteTimeout))
+				_ = rw.writeTo(conn, req)
+				_ = req.Body.Close()
+				return
 			}
-		}
-		targetPack, ok := p.hostToPack[reqHost]
-		if !ok {
-			rw := newBufferedResponseWriter()
-			writeBlockedHostJSON(rw, reqHost)
-			rw.closeConn = true
-			_ = conn.SetWriteDeadline(time.Now().Add(proxyWriteTimeout))
-			_ = rw.writeTo(conn, req)
-			_ = req.Body.Close()
-			return
-		}
-		if targetPack == "" {
-			targetPack = packName
 		}
 
 		rewritten := req.Clone(p.ctx)
 		rewritten.URL.Scheme = ""
 		rewritten.URL.Host = ""
-		rewritten.URL.Path = "/" + targetPack + ensureLeadingSlash(req.URL.Path)
+		rewritten.URL.Path = "/" + packName + ensureLeadingSlash(req.URL.Path)
 		rewritten.RequestURI = rewritten.URL.RequestURI()
 		rewritten.Body = req.Body
 
@@ -384,12 +382,7 @@ func (p *Proxy) leafCertificate(host string) (*tls.Certificate, error) {
 	}
 	p.certMu.RUnlock()
 
-	p.certMu.Lock()
-	defer p.certMu.Unlock()
-	if cert, ok := p.certs[host]; ok {
-		return cert, nil
-	}
-
+	// Generate key and sign leaf certificate outside certMu so concurrent handshakes do not serialize on keygen.
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate leaf key for %s: %w", host, err)
@@ -423,6 +416,12 @@ func (p *Proxy) leafCertificate(host string) (*tls.Certificate, error) {
 	cert := &tls.Certificate{
 		Certificate: [][]byte{der},
 		PrivateKey:  leafKey,
+	}
+
+	p.certMu.Lock()
+	defer p.certMu.Unlock()
+	if existing, ok := p.certs[host]; ok {
+		return existing, nil
 	}
 	p.certs[host] = cert
 	return cert, nil
@@ -534,6 +533,30 @@ func writeBlockedHostJSON(w http.ResponseWriter, host string) {
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
 	w.WriteHeader(http.StatusForbidden)
 	_, _ = w.Write(body)
+}
+
+func writeHostMismatchJSON(w http.ResponseWriter, connectHost, reqHost string) {
+	body, _ := json.Marshal(map[string]any{
+		"error":        "rig_proxy_host_mismatch",
+		"connect_host": connectHost,
+		"request_host": reqHost,
+		"message":      fmt.Sprintf("inner HTTP Host %q does not match CONNECT host %q", reqHost, connectHost),
+	})
+	body = append(body, '\n')
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write(body)
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
 }
 
 type bufferedResponseWriter struct {
