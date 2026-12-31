@@ -32,7 +32,7 @@ import (
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.10.0"
+const version = "0.11.0"
 
 func handleFlagErr(err error, fix string, next ...string) int {
 	if errors.Is(err, flag.ErrHelp) {

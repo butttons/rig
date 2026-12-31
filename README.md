@@ -26,8 +26,9 @@ Agents already write the code, so with the right tooling they can write and main
 3. **`rig probe` — Drift detection.** Three modes: `--offline` (structural/schema checks), `--spec` (OpenAPI 3.0/3.1 contract verification), and `--live` (read-only JSON key-shape/type comparison against a real sandbox with no PII/secret leakage).
 4. **`rig report` — Visual proof & trace export.** Generates a lean offline HTML visual diff viewer (`Side-by-Side`, `Swipe`, `Diff`, `Onion-Skin`, with a copyable `rig bless` hint), and exports `trace.zip` via `--format playwright` so you can open runs directly in Playwright Trace Viewer.
 
-## What's new in `v0.10.0`
+## What's new in `v0.11.0`
 
+- **Zero-code-change HTTPS MITM proxy (`rig sim --proxy`):** Declare upstream `"hosts": ["api.stripe.com"]` on any pack and run `rig sim --proxy` (or `rig up --proxy`). `rig` generates an ephemeral in-memory ECDSA P-256 CA (writing only the public `.rig/ca.pem` cert to disk), terminates TLS locally for declared pack hosts, and rejects all unknown hosts with `403` (zero external network). Boot Node 24+, Go, Rust, or Python with `HTTPS_PROXY`, `NODE_USE_ENV_PROXY=1`, `NODE_EXTRA_CA_CERTS=.rig/ca.pem`, and `SSL_CERT_FILE=.rig/ca.pem` — no `*_BASE_URL` product-code overrides needed. *(Caveat: Cloudflare Workers `workerd` isolates ignore `HTTPS_PROXY`, so CF Workers keep `*_BASE_URL`.)*
 - **Built-in relative date/time expressions:** Use `{{today}}`, `{{now_iso+2h}}`, `{{now_unix}}`, `@TZ` timezone overrides (e.g., `{{today@UTC}}`), and `RIG_NOW` to pin the clock deterministically instead of hardcoding dates that rot.
 - **Semantic/accessible CDP locators + `cdp.drag`:** Target elements with `role=`, `text=`, `label=`, and `testid=` instead of brittle CSS classes. `cdp.click`, `cdp.fill`, and `cdp.drag` wait automatically for actionability before interacting.
 - **`rig report` & Playwright Trace Viewer export:** Lean offline visual diff viewer (`Side-by-Side`, `Swipe`, `Diff`, `Onion-Skin` modes + `rig bless` hint) and `rig report --format playwright` to emit `trace.zip` for full Playwright Trace Viewer inspection.
@@ -83,6 +84,20 @@ cd rig
 go build -o ./bin/rig ./cmd/rig
 install -m 0755 ./bin/rig ~/.local/bin/rig
 rig version
+```
+
+## Adopt with a coding agent
+
+Copy-paste this prompt into your coding agent (Claude Code, Codex, Gemini, etc.) to adopt `rig` or migrate an existing Playwright suite:
+
+```text
+Adopt `rig` (https://github.com/butttons/rig) in this repo for local-first, zero-network E2E and visual verification — migrating existing Playwright specs where `rig` fits and keeping Playwright only where imperative browser logic is genuinely needed.
+
+1. Check `rig version` (install from GitHub Releases if missing), then read `rig guide` and `rig schema config|pack|flow` before writing any files.
+2. Audit external API dependencies and existing Playwright tests in this repo.
+3. Create `rig.jsonc`, declarative simulator packs (`rig/packs/*.jsonc`) with `"hosts"` and strict `request_schema` on write routes (or `rig pack sync --from-openapi` if an OpenAPI/ts-rest spec exists), and flows (`rig/flows/*.jsonc`) using relative dates (`{{today}}`, `{{now_iso}}`) and semantic CDP locators (`role=`, `text=`, `label=`, `testid=`). For Node/Go/Rust/Python services, prefer `rig sim --proxy` (`HTTPS_PROXY` + `NODE_USE_ENV_PROXY=1` + `NODE_EXTRA_CA_CERTS=.rig/ca.pem` + `SSL_CERT_FILE=.rig/ca.pem`) for zero product-code changes; for runtimes that ignore `HTTPS_PROXY` (e.g. Cloudflare `workerd`), use minimal optional `*_BASE_URL` env overrides only (no `if (test)` branches).
+4. Wire a single local/CI verification script that boots the real local app stack + ephemeral DB/auth fixtures against `rig sim` (do NOT silently fall back to simulator-only flows), runs `rig validate && rig probe --offline && rig run`, generates `rig report` + `rig report --format playwright`, and cleans up all child processes/ports on exit.
+5. Run the full suite end-to-end (including migrated browser/CDP flows) until 100% green, then summarize what migrated cleanly vs. any Playwright specs left behind and why.
 ```
 
 ## Quickstart

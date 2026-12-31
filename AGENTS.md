@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repository guide for AI coding agents and contributors working in `rig` (`v0.10.0`).
+Repository guide for AI coding agents and contributors working in `rig` (`v0.11.0`).
 
 ## Overview
 
