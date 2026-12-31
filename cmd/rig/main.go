@@ -24,6 +24,7 @@ import (
 	"github.com/butttons/rig/internal/mote"
 	"github.com/butttons/rig/internal/pgproxy"
 	"github.com/butttons/rig/internal/probe"
+	"github.com/butttons/rig/internal/report"
 	"github.com/butttons/rig/internal/runner"
 	"github.com/butttons/rig/internal/sim"
 	"github.com/butttons/rig/internal/visual"
@@ -80,6 +81,8 @@ func runCLI(args []string) int {
 		return cmdRun(args[1:])
 	case "diff":
 		return cmdDiff(args[1:])
+	case "report":
+		return cmdReport(args[1:])
 	case "bless":
 		return cmdBless(args[1:])
 	default:
@@ -707,6 +710,7 @@ func cmdRun(args []string) int {
 		NoStitch:      *noStitch,
 		PerFlowVideos: *perFlowVideos,
 		SlowMoMS:      *slowmo,
+		OutDir:        visual.DefaultOutDir,
 	}
 
 	// Avoid split-brain simulator state: if an external `rig sim` is already
@@ -895,6 +899,48 @@ func cmdDiff(args []string) int {
 	if rep.Changed > 0 || rep.InvariantErrs > 0 {
 		return 1
 	}
+	return 0
+}
+
+func cmdReport(args []string) int {
+	fs := flag.NewFlagSet("report", flag.ContinueOnError)
+	inPath := fs.String("in", visual.DefaultOutDir, "input directory or trace.json path")
+	outPath := fs.String("out", "", "output HTML report path (default <in>/report.html)")
+	openHTML := fs.Bool("open", false, "open generated report in default browser")
+	embedImages := fs.Bool("embed-images", true, "embed PNG screenshots as base64 data URIs up to size cap")
+	if err := fs.Parse(args); err != nil {
+		return handleFlagErr(err, "rig report [--in .rig/out] [--out .rig/out/report.html] [--embed-images=true] [--open]")
+	}
+
+	resolvedOut := strings.TrimSpace(*outPath)
+	if resolvedOut == "" {
+		base := strings.TrimSpace(*inPath)
+		if base == "" {
+			base = visual.DefaultOutDir
+		}
+		if info, err := os.Stat(base); err == nil && !info.IsDir() {
+			base = filepath.Dir(base)
+		} else if strings.HasSuffix(strings.ToLower(base), ".json") {
+			base = filepath.Dir(base)
+		}
+		resolvedOut = filepath.Join(base, report.DefaultReportFileName)
+	}
+
+	if err := report.GenerateWithOptions(*inPath, resolvedOut, report.Options{EmbedImages: *embedImages}); err != nil {
+		return printCLIError(os.Stderr, err.Error(), "run `rig run` first to generate trace.json", "rig run", "rig guide flows")
+	}
+
+	if *openHTML {
+		opener := "open"
+		if runtime.GOOS == "linux" {
+			opener = "xdg-open"
+		}
+		if err := exec.Command(opener, resolvedOut).Start(); err != nil {
+			return printCLIError(os.Stderr, fmt.Sprintf("failed to open %s: %v", resolvedOut, err), "open "+resolvedOut+" manually in your browser")
+		}
+	}
+
+	fmt.Fprintf(os.Stdout, "%s\n", resolvedOut)
 	return 0
 }
 

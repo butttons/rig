@@ -38,6 +38,7 @@ type Options struct {
 	Browser     *cdp.Browser  // optional pre-launched Chromium instance (auto-launched if nil and any flow uses cdp.*)
 	Mote        *mote.Options // optional mote driver options override (used when cfg.Driver == "mote")
 	Visual      *visual.Store // optional visual diff store (defaults to rig/baselines & .rig/out)
+	OutDir      string        // optional output directory for trace.json (defaults to Visual.OutDir when set)
 	FlowFilter   string
 	ActorFilter  string
 	Concurrency  int
@@ -81,6 +82,7 @@ type Report struct {
 	Results    []CaseResult      `json:"results"`
 	Clusters   []FailureCluster  `json:"clusters,omitempty"`
 	Visual     *visual.RunReport `json:"visual,omitempty"`
+	TracePath  string            `json:"trace_path,omitempty"`
 }
 
 type workItem struct {
@@ -113,6 +115,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	items := buildMatrix(cfg, opts.Flows, opts.FlowFilter, opts.ActorFilter)
 	results := make([]CaseResult, len(items))
+	traces := make([]FlowTrace, len(items))
 
 	if len(items) == 0 {
 		return &Report{DurationMS: time.Since(start).Milliseconds()}, nil
@@ -197,7 +200,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	visStore := opts.Visual
 	if visStore == nil && needsUI {
-		visStore = visual.NewStore("", "")
+		outDir := opts.OutDir
+		if outDir == "" {
+			outDir = visual.DefaultOutDir
+		}
+		visStore = visual.NewStore("", outDir)
 	}
 
 	writePerFlow := opts.PerFlowVideos || opts.NoStitch
@@ -274,6 +281,15 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				RootCause: err.Error(),
 				Repro:     fmt.Sprintf("rig run --flow %s --actor %s", it.flow.ID, it.actorName),
 			}
+			traces[idx] = FlowTrace{
+				FlowID: it.flow.ID,
+				Actor:  it.actorName,
+				Plan:   it.actor.Plan,
+				Role:   it.actor.Role,
+				Tenant: it.actor.Tenant,
+				Status: "fail",
+				Error:  err.Error(),
+			}
 			return
 		}
 		var curBrowser *cdp.Browser
@@ -299,6 +315,15 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				RootCause: ctx.Err().Error(),
 				Repro:     fmt.Sprintf("rig run --flow %s --actor %s", it.flow.ID, it.actorName),
 			}
+			traces[idx] = FlowTrace{
+				FlowID: it.flow.ID,
+				Actor:  it.actorName,
+				Plan:   it.actor.Plan,
+				Role:   it.actor.Role,
+				Tenant: it.actor.Tenant,
+				Status: "fail",
+				Error:  ctx.Err().Error(),
+			}
 			return
 		}
 		defer func() { <-sem }()
@@ -314,7 +339,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			localSim = ws.eng
 			runCfg = ws.cfg
 		}
-		results[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, opts.Extensions, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, recordFormat, writePerFlow, opts.SlowMoMS, &encodeWG, onSegment, items[idx])
+		results[idx], traces[idx] = runOne(ctx, runCfg, client, localSim, opts.SimBaseURL, opts.Extensions, curBrowser, curBrowserErr, moteOpts, visStore, opts.BaseDir, recordFormat, writePerFlow, opts.SlowMoMS, &encodeWG, onSegment, items[idx])
 	}
 
 	var parallelIndices []int
@@ -424,6 +449,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 
+	traceDir := strings.TrimSpace(opts.OutDir)
+	if traceDir == "" && visStore != nil && strings.TrimSpace(visStore.OutDir) != "" {
+		traceDir = visStore.OutDir
+	}
+	if traceDir != "" {
+		tr := buildTrace(traceDir, rep.DurationMS, traces, secrets)
+		if tp, err := SaveTrace(traceDir, tr); err == nil {
+			rep.TracePath = tp
+		}
+	}
+
 	clusterMap := map[string]*FailureCluster{}
 	for _, r := range results {
 		if r.Passed {
@@ -482,7 +518,7 @@ func buildMatrix(cfg *config.Config, flows []*config.Flow, flowFilter, actorFilt
 	return items
 }
 
-func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, extMgr *ext.Manager, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir, recordFormat string, writePerFlow bool, slowMoMS int, encodeWG *sync.WaitGroup, onSegment func(video.Segment), item workItem) CaseResult {
+func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL string, extMgr *ext.Manager, browser *cdp.Browser, browserLaunchErr error, moteOpts *mote.Options, visStore *visual.Store, baseDir, recordFormat string, writePerFlow bool, slowMoMS int, encodeWG *sync.WaitGroup, onSegment func(video.Segment), item workItem) (CaseResult, FlowTrace) {
 	start := time.Now()
 	res := CaseResult{
 		FlowID: item.flow.ID,
@@ -491,6 +527,15 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		Role:   item.actor.Role,
 		Tenant: item.actor.Tenant,
 		Passed: true,
+	}
+	ft := FlowTrace{
+		FlowID: item.flow.ID,
+		Actor:  item.actorName,
+		Plan:   item.actor.Plan,
+		Role:   item.actor.Role,
+		Tenant: item.actor.Tenant,
+		Status: "pass",
+		Steps:  make([]StepTrace, 0, len(item.flow.Steps)),
 	}
 
 	simNamespace := ""
@@ -595,17 +640,38 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		}
 	}()
 
+	failed := false
 	for i, step := range item.flow.Steps {
+		stepStart := time.Now()
 		stepLabel := step.Name
 		if stepLabel == "" {
 			stepLabel = fmt.Sprintf("step[%d](%s)", i, step.Kind)
+		}
+		st := StepTrace{
+			Index:  i,
+			Name:   step.Name,
+			Verb:   step.Kind,
+			Target: stepTargetPreview(step, item.actorName, actorCopy),
+			Status: "pass",
+		}
+		if failed {
+			st.Status = "skip"
+			ft.Steps = append(ft.Steps, st)
+			continue
 		}
 		if err := ctx.Err(); err != nil {
 			res.Passed = false
 			res.FailedAt = stepLabel
 			res.RootCause = err.Error()
 			res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
-			break
+			st.Status = "fail"
+			st.Error = err.Error()
+			st.DurationMS = time.Since(stepStart).Milliseconds()
+			ft.Steps = append(ft.Steps, st)
+			ft.Status = "fail"
+			ft.Error = err.Error()
+			failed = true
+			continue
 		}
 		res.StepsRun = i + 1
 		if isUIStep(step.Kind) && ui == nil {
@@ -616,7 +682,14 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 					res.FailedAt = stepLabel
 					res.RootCause = err.Error()
 					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
-					break
+					st.Status = "fail"
+					st.Error = err.Error()
+					st.DurationMS = time.Since(stepStart).Milliseconds()
+					ft.Steps = append(ft.Steps, st)
+					ft.Status = "fail"
+					ft.Error = err.Error()
+					failed = true
+					continue
 				}
 				ui = md
 			} else {
@@ -625,14 +698,28 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 					res.FailedAt = stepLabel
 					res.RootCause = browserLaunchErr.Error()
 					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
-					break
+					st.Status = "fail"
+					st.Error = browserLaunchErr.Error()
+					st.DurationMS = time.Since(stepStart).Milliseconds()
+					ft.Steps = append(ft.Steps, st)
+					ft.Status = "fail"
+					ft.Error = browserLaunchErr.Error()
+					failed = true
+					continue
 				}
 				if browser == nil {
 					res.Passed = false
 					res.FailedAt = stepLabel
 					res.RootCause = "no CDP browser available"
 					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
-					break
+					st.Status = "fail"
+					st.Error = res.RootCause
+					st.DurationMS = time.Since(stepStart).Milliseconds()
+					ft.Steps = append(ft.Steps, st)
+					ft.Status = "fail"
+					ft.Error = res.RootCause
+					failed = true
+					continue
 				}
 				pg, err := browser.NewPage(ctx)
 				if err != nil {
@@ -640,7 +727,14 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 					res.FailedAt = stepLabel
 					res.RootCause = err.Error()
 					res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
-					break
+					st.Status = "fail"
+					st.Error = err.Error()
+					st.DurationMS = time.Since(stepStart).Milliseconds()
+					ft.Steps = append(ft.Steps, st)
+					ft.Status = "fail"
+					ft.Error = err.Error()
+					failed = true
+					continue
 				}
 				if canRecord {
 					_ = pg.StartRecording(ctx)
@@ -652,13 +746,22 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		if cdpPage != nil && isBrowserStep(step.Kind) {
 			ranBrowserStep = true
 		}
-		if err := execStep(ctx, cfg, client, localSim, simBaseURL, simNamespace, extMgr, ui, visStore, item.flow.ID, item.flow.SourceDir, baseDir, item.actorName, &actorCopy, step); err != nil {
+		if err := execStep(ctx, cfg, client, localSim, simBaseURL, simNamespace, extMgr, ui, visStore, item.flow.ID, item.flow.SourceDir, baseDir, item.actorName, &actorCopy, step, &st); err != nil {
 			res.Passed = false
 			res.FailedAt = stepLabel
 			res.RootCause = err.Error()
 			res.Repro = fmt.Sprintf("rig run --flow %s --actor %s", item.flow.ID, item.actorName)
-			break
+			st.Status = "fail"
+			st.Error = err.Error()
+			st.DurationMS = time.Since(stepStart).Milliseconds()
+			ft.Steps = append(ft.Steps, st)
+			ft.Status = "fail"
+			ft.Error = err.Error()
+			failed = true
+			continue
 		}
+		st.DurationMS = time.Since(stepStart).Milliseconds()
+		ft.Steps = append(ft.Steps, st)
 		if slowMoMS > 0 && isUIStep(step.Kind) {
 			select {
 			case <-time.After(time.Duration(slowMoMS) * time.Millisecond):
@@ -667,10 +770,56 @@ func runOne(ctx context.Context, cfg *config.Config, client *http.Client, localS
 		}
 	}
 	res.Duration = time.Since(start)
-	return res
+	ft.DurationMS = res.Duration.Milliseconds()
+	return res, ft
 }
 
-func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL, simNamespace string, extMgr *ext.Manager, ui driver.UIDriver, visStore *visual.Store, flowID, flowDir, baseDir, actorName string, actorPtr *config.ActorConfig, step config.StepSpec) error {
+func stepTargetPreview(step config.StepSpec, actorName string, actor config.ActorConfig) string {
+	switch {
+	case step.URL != "":
+		return renderActorString(step.URL, actorName, actor)
+	case step.Target != "":
+		return renderActorString(step.Target, actorName, actor)
+	case step.Selector != "":
+		return renderActorString(step.Selector, actorName, actor)
+	case step.Path != "":
+		if step.Surface != "" {
+			return step.Surface + " " + renderActorString(step.Path, actorName, actor)
+		}
+		return renderActorString(step.Path, actorName, actor)
+	case step.Tool != "":
+		if step.Surface != "" {
+			return step.Surface + ":" + step.Tool
+		}
+		return step.Tool
+	case step.State != "":
+		return renderActorString(step.State, actorName, actor)
+	case step.Pack != "" && step.Table != "":
+		return step.Pack + "." + step.Table
+	case step.Pack != "" && step.Fault != "":
+		return step.Pack + "/" + step.Fault
+	case step.Left != nil && step.Right != nil:
+		return step.Left.Surface + " vs " + step.Right.Surface
+	case step.URLPattern != "":
+		return renderActorString(step.URLPattern, actorName, actor)
+	case step.Button != "":
+		return renderActorString(step.Button, actorName, actor)
+	case step.Direction != "":
+		return renderActorString(step.Direction, actorName, actor)
+	case step.Script != "":
+		return truncate(renderActorString(step.Script, actorName, actor), 120)
+	case step.Text != "":
+		return renderActorString(step.Text, actorName, actor)
+	case step.Contains != "":
+		return renderActorString(step.Contains, actorName, actor)
+	case step.Equals != "":
+		return renderActorString(step.Equals, actorName, actor)
+	default:
+		return ""
+	}
+}
+
+func execStep(ctx context.Context, cfg *config.Config, client *http.Client, localSim *sim.Engine, simBaseURL, simNamespace string, extMgr *ext.Manager, ui driver.UIDriver, visStore *visual.Store, flowID, flowDir, baseDir, actorName string, actorPtr *config.ActorConfig, step config.StepSpec, trace *StepTrace) error {
 	actor := *actorPtr
 	if strings.HasPrefix(step.Kind, "ext.") {
 		parts := strings.SplitN(strings.TrimPrefix(step.Kind, "ext."), ".", 2)
@@ -783,21 +932,71 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		return nil
 
 	case "http":
-		status, hdrs, body, err := callHTTP(ctx, cfg, client, actorName, actor, step.Surface, step.Method, step.Path, step.Headers, step.Body)
+		status, reqURL, reqHdrs, reqBody, hdrs, body, err := callHTTPFull(ctx, cfg, client, actorName, actor, step.Surface, step.Method, step.Path, step.Headers, step.Body)
 		if err != nil {
 			return err
 		}
-		return checkExpect(step.Expect, status, hdrs, body)
+		if trace != nil {
+			method := strings.ToUpper(step.Method)
+			if method == "" {
+				method = http.MethodGet
+			}
+			trace.Target = reqURL
+			trace.HTTP = &HTTPTrace{
+				Method:      method,
+				URL:         reqURL,
+				Status:      status,
+				ReqHeaders:  RedactHeaders(reqHdrs, nil),
+				ReqBody:     redactAndTruncateBody(reqBody, nil, MaxTraceBodyBytes),
+				RespHeaders: RedactHeaders(hdrs, nil),
+				RespBody:    redactAndTruncateBody(body, nil, MaxTraceBodyBytes),
+			}
+		}
+		expErr := checkExpect(step.Expect, status, hdrs, body)
+		if trace != nil && step.Expect != nil {
+			trace.Assertions = append(trace.Assertions, AssertionTrace{
+				Label:  "expect",
+				Passed: expErr == nil,
+				Detail: errString(expErr),
+			})
+		}
+		return expErr
 
 	case "mcp":
 		allowed, status, body, err := callMCP(ctx, cfg, client, actorName, actor, step.Surface, step.Tool, step.Arguments)
 		if err != nil {
 			return err
 		}
-		if step.Expect != nil && step.Expect.Allow != nil && allowed != *step.Expect.Allow {
-			return fmt.Errorf("mcp tool %q allow=%v, want %v (body=%s)", step.Tool, allowed, *step.Expect.Allow, truncate(string(body), 200))
+		if trace != nil {
+			reqBytes, _ := json.Marshal(renderActorMap(step.Arguments, actorName, actor))
+			surfURL := ""
+			if surf, ok := cfg.Surfaces[step.Surface]; ok {
+				surfURL = surf.BaseURL
+			}
+			trace.HTTP = &HTTPTrace{
+				Method:   http.MethodPost,
+				URL:      surfURL,
+				Status:   status,
+				ReqBody:  redactAndTruncateBody(reqBytes, nil, MaxTraceBodyBytes),
+				RespBody: redactAndTruncateBody(body, nil, MaxTraceBodyBytes),
+			}
 		}
-		return checkExpect(step.Expect, status, nil, body)
+		if step.Expect != nil && step.Expect.Allow != nil && allowed != *step.Expect.Allow {
+			err := fmt.Errorf("mcp tool %q allow=%v, want %v (body=%s)", step.Tool, allowed, *step.Expect.Allow, truncate(string(body), 200))
+			if trace != nil {
+				trace.Assertions = append(trace.Assertions, AssertionTrace{Label: "allow", Passed: false, Detail: err.Error()})
+			}
+			return err
+		}
+		expErr := checkExpect(step.Expect, status, nil, body)
+		if trace != nil && step.Expect != nil {
+			trace.Assertions = append(trace.Assertions, AssertionTrace{
+				Label:  "expect",
+				Passed: expErr == nil,
+				Detail: errString(expErr),
+			})
+		}
+		return expErr
 
 	case "parity":
 		if step.Left == nil || step.Right == nil {
@@ -849,6 +1048,12 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			return err
 		}
 		failures := filterStepInvariants(vRes.Failures, step.IgnoreInvariants)
+		if trace != nil {
+			trace.Target = targetURL
+			if len(failures) > 0 {
+				trace.Invariants = append(trace.Invariants, failures...)
+			}
+		}
 		if len(failures) > 0 {
 			return formatInvariantFailures(failures)
 		}
@@ -869,6 +1074,9 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 			return err
 		}
 		failures = filterStepInvariants(failures, step.IgnoreInvariants)
+		if trace != nil && len(failures) > 0 {
+			trace.Invariants = append(trace.Invariants, failures...)
+		}
 		if len(failures) > 0 {
 			return formatInvariantFailures(failures)
 		}
@@ -901,6 +1109,20 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		fr, err := visStore.Record(flowID, state, actorName, pngBytes, invs, dOpts)
 		if err != nil {
 			return err
+		}
+		if trace != nil {
+			trace.Target = flowID + "/" + state
+			trace.Invariants = append(trace.Invariants, invs...)
+			trace.Visual = &VisualTrace{
+				State:          state,
+				Status:         fr.Status,
+				ChangedPixels:  fr.ChangedPixels,
+				TotalPixels:    fr.TotalPixels,
+				ChangedPercent: fr.ChangedPercent,
+				BaselinePath:   fr.BaselinePath,
+				ActualPath:     fr.ActualPath,
+				DiffPath:       fr.DiffPath,
+			}
 		}
 		if len(invs) > 0 {
 			return formatInvariantFailures(invs)
@@ -1257,29 +1479,43 @@ func evalParitySide(ctx context.Context, cfg *config.Config, client *http.Client
 	return allowed, fmt.Sprintf("http status=%d body=%s", status, truncate(string(body), 120)), nil
 }
 
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
 func callHTTP(ctx context.Context, cfg *config.Config, client *http.Client, actorName string, actor config.ActorConfig, surfaceName, method, reqPath string, extraHeaders map[string]string, body any) (int, http.Header, []byte, error) {
+	status, _, _, _, hdrs, respBody, err := callHTTPFull(ctx, cfg, client, actorName, actor, surfaceName, method, reqPath, extraHeaders, body)
+	return status, hdrs, respBody, err
+}
+
+func callHTTPFull(ctx context.Context, cfg *config.Config, client *http.Client, actorName string, actor config.ActorConfig, surfaceName, method, reqPath string, extraHeaders map[string]string, body any) (int, string, http.Header, []byte, http.Header, []byte, error) {
 	surf, ok := cfg.Surfaces[surfaceName]
 	if !ok {
-		return 0, nil, nil, fmt.Errorf("unknown surface %q", surfaceName)
+		return 0, "", nil, nil, nil, nil, fmt.Errorf("unknown surface %q", surfaceName)
 	}
 	if method == "" {
 		method = http.MethodGet
 	}
 	fullURL := strings.TrimRight(surf.BaseURL, "/") + "/" + strings.TrimLeft(renderActorString(reqPath, actorName, actor), "/")
 
+	var reqBytes []byte
 	var bodyReader io.Reader
 	if body != nil {
 		rendered := renderActorAny(body, actorName, actor)
 		b, err := json.Marshal(rendered)
 		if err != nil {
-			return 0, nil, nil, err
+			return 0, fullURL, nil, nil, nil, nil, err
 		}
+		reqBytes = b
 		bodyReader = bytes.NewReader(b)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), fullURL, bodyReader)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, fullURL, nil, reqBytes, nil, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -1290,14 +1526,15 @@ func callHTTP(ctx context.Context, cfg *config.Config, client *http.Client, acto
 		req.Header.Set("Authorization", "Bearer "+actor.Token)
 	}
 	applyHeaders(req, extraHeaders, actorName, actor)
+	reqHdrs := req.Header.Clone()
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, nil, nil, annotateConnRefused(surfaceName, err)
+		return 0, fullURL, reqHdrs, reqBytes, nil, nil, annotateConnRefused(surfaceName, err)
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, resp.Header, respBody, nil
+	return resp.StatusCode, fullURL, reqHdrs, reqBytes, resp.Header, respBody, nil
 }
 
 func callMCP(ctx context.Context, cfg *config.Config, client *http.Client, actorName string, actor config.ActorConfig, surfaceName, tool string, args map[string]any) (bool, int, []byte, error) {
