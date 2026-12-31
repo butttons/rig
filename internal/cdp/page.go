@@ -659,64 +659,39 @@ func (p *Page) Visit(ctx context.Context, rawURL string, opts driver.VisitOption
 	}, nil
 }
 
-// Click clicks the first element matching CSS selector.
+// Click waits until the element matching selector (CSS or semantic locator)
+// is actionable (visible, enabled, stable, unobstructed) and clicks it.
 func (p *Page) Click(ctx context.Context, selector string) error {
 	p.markAction()
-	selJSON, _ := json.Marshal(selector)
-	expr := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
-		if (!el) return { ok: false, error: "element not found" };
-		el.scrollIntoView({ block: "center", inline: "center" });
-		el.click();
-		return { ok: true };
-	})()`, string(selJSON))
-	var res struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := p.evalJSON(ctx, expr, &res); err != nil {
-		return err
-	}
-	if !res.OK {
-		return fmt.Errorf("click %q: %s", selector, res.Error)
-	}
-	return nil
+	_, err := p.waitAndAct(ctx, "click", selector, `el.click(); return { ok: true };`)
+	return err
 }
 
-// Fill sets the value of an input/textarea matching selector and dispatches input/change events.
+// Fill waits until the input/textarea matching selector (CSS or semantic locator)
+// is actionable, sets its value, and dispatches input/change events.
 func (p *Page) Fill(ctx context.Context, selector, value string) error {
 	p.markAction()
-	selJSON, _ := json.Marshal(selector)
 	valJSON, _ := json.Marshal(value)
-	expr := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
-		if (!el) return { ok: false, error: "element not found" };
-		el.focus();
+	body := fmt.Sprintf(`el.focus();
 		const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
 		const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
 		if (setter) setter.call(el, %s); else el.value = %s;
 		el.dispatchEvent(new Event("input", { bubbles: true }));
 		el.dispatchEvent(new Event("change", { bubbles: true }));
-		return { ok: true };
-	})()`, string(selJSON), string(valJSON), string(valJSON))
-	var res struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := p.evalJSON(ctx, expr, &res); err != nil {
-		return err
-	}
-	if !res.OK {
-		return fmt.Errorf("fill %q: %s", selector, res.Error)
-	}
-	return nil
+		return { ok: true };`, string(valJSON), string(valJSON))
+	_, err := p.waitAndAct(ctx, "fill", selector, body)
+	return err
 }
 
-// AssertVisible verifies that an element matching selector exists and is visibly rendered.
+// AssertVisible verifies that an element matching selector (CSS or semantic locator)
+// exists and is visibly rendered.
 func (p *Page) AssertVisible(ctx context.Context, selector string) error {
-	selJSON, _ := json.Marshal(selector)
+	loc, err := ParseLocator(selector)
+	if err != nil {
+		return fmt.Errorf("expect_visible %q: %w", selector, err)
+	}
 	expr := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
+		const el = %s;
 		if (!el) return { ok: false, error: "element not found" };
 		const cs = getComputedStyle(el);
 		const r = el.getBoundingClientRect();
@@ -727,7 +702,7 @@ func (p *Page) AssertVisible(ctx context.Context, selector string) error {
 			return { ok: false, error: "element has zero bounding box" };
 		}
 		return { ok: true };
-	})()`, string(selJSON))
+	})()`, loc.ResolveJS())
 	var res struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
@@ -1024,14 +999,17 @@ func (p *Page) PressKey(ctx context.Context, selector, key string, modifiers []s
 	}
 
 	if selector != "" {
-		selJSON, _ := json.Marshal(selector)
+		loc, err := ParseLocator(selector)
+		if err != nil {
+			return fmt.Errorf("press_key %q on %q: %w", key, selector, err)
+		}
 		expr := fmt.Sprintf(`(() => {
-			const el = document.querySelector(%s);
+			const el = %s;
 			if (!el) return { ok: false, error: "element not found" };
 			el.scrollIntoView({ block: "center", inline: "center" });
 			el.focus();
 			return { ok: true };
-		})()`, string(selJSON))
+		})()`, loc.ResolveJS())
 		var res struct {
 			OK    bool   `json:"ok"`
 			Error string `json:"error"`
@@ -1161,29 +1139,58 @@ func (p *Page) UploadFile(ctx context.Context, selector string, files []string) 
 		absFiles[i] = abs
 	}
 
-	var docRes struct {
-		Root struct {
+	loc, err := ParseLocator(selector)
+	if err != nil {
+		return fmt.Errorf("upload_file %q: %w", selector, err)
+	}
+	if loc.Kind == LocatorCSS {
+		var docRes struct {
+			Root struct {
+				NodeID int `json:"nodeId"`
+			} `json:"root"`
+		}
+		if err := p.browser.send(ctx, p.sessionID, "DOM.getDocument", map[string]any{"depth": 1}, &docRes); err != nil {
+			return fmt.Errorf("upload_file: DOM.getDocument: %w", err)
+		}
+		var qRes struct {
 			NodeID int `json:"nodeId"`
-		} `json:"root"`
+		}
+		if err := p.browser.send(ctx, p.sessionID, "DOM.querySelector", map[string]any{
+			"nodeId":   docRes.Root.NodeID,
+			"selector": loc.Value,
+		}, &qRes); err != nil {
+			return fmt.Errorf("upload_file: DOM.querySelector %q: %w", selector, err)
+		}
+		if qRes.NodeID == 0 {
+			return fmt.Errorf("upload_file %q: element not found", selector)
+		}
+		if err := p.browser.send(ctx, p.sessionID, "DOM.setFileInputFiles", map[string]any{
+			"nodeId": qRes.NodeID,
+			"files":  absFiles,
+		}, nil); err != nil {
+			return fmt.Errorf("upload_file %q: DOM.setFileInputFiles: %w", selector, err)
+		}
+		return nil
 	}
-	if err := p.browser.send(ctx, p.sessionID, "DOM.getDocument", map[string]any{"depth": 1}, &docRes); err != nil {
-		return fmt.Errorf("upload_file: DOM.getDocument: %w", err)
+
+	var evalRes struct {
+		Result struct {
+			ObjectID string `json:"objectId"`
+			Subtype  string `json:"subtype"`
+		} `json:"result"`
 	}
-	var qRes struct {
-		NodeID int `json:"nodeId"`
+	if err := p.browser.send(ctx, p.sessionID, "Runtime.evaluate", map[string]any{
+		"expression":    loc.ResolveJS(),
+		"returnByValue": false,
+	}, &evalRes); err != nil {
+		return fmt.Errorf("upload_file %q: %w", selector, err)
 	}
-	if err := p.browser.send(ctx, p.sessionID, "DOM.querySelector", map[string]any{
-		"nodeId":   docRes.Root.NodeID,
-		"selector": selector,
-	}, &qRes); err != nil {
-		return fmt.Errorf("upload_file: DOM.querySelector %q: %w", selector, err)
-	}
-	if qRes.NodeID == 0 {
+	if evalRes.Result.ObjectID == "" || evalRes.Result.Subtype == "null" {
 		return fmt.Errorf("upload_file %q: element not found", selector)
 	}
 	if err := p.browser.send(ctx, p.sessionID, "DOM.setFileInputFiles", map[string]any{
-		"nodeId": qRes.NodeID,
-		"files":  absFiles,
+		"objectId": evalRes.Result.ObjectID,
+		"files":    absFiles,
 	}, nil); err != nil {
 		return fmt.Errorf("upload_file %q: DOM.setFileInputFiles: %w", selector, err)
 	}
@@ -1229,17 +1236,20 @@ func (p *Page) EmulateMedia(ctx context.Context, opts driver.MediaOptions) error
 	return nil
 }
 
-// Hover computes the center of selector via getBoundingClientRect() and dispatches mouseMoved.
+// Hover computes the center of selector (CSS or semantic locator) via getBoundingClientRect() and dispatches mouseMoved.
 func (p *Page) Hover(ctx context.Context, selector string) error {
 	p.markAction()
-	selJSON, _ := json.Marshal(selector)
+	loc, err := ParseLocator(selector)
+	if err != nil {
+		return fmt.Errorf("hover %q: %w", selector, err)
+	}
 	expr := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
+		const el = %s;
 		if (!el) return { ok: false, error: "element not found" };
 		el.scrollIntoView({ block: "center", inline: "center" });
 		const r = el.getBoundingClientRect();
 		return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-	})()`, string(selJSON))
+	})()`, loc.ResolveJS())
 	var res struct {
 		OK    bool    `json:"ok"`
 		Error string  `json:"error"`
@@ -1262,8 +1272,8 @@ func (p *Page) Hover(ctx context.Context, selector string) error {
 	return nil
 }
 
-// Drag presses the left mouse button at the center of selector, interpolates
-// steps mouseMoved events by (dx, dy) across durationMs, and releases at (x0+dx, y0+dy).
+// Drag waits until selector (CSS or semantic locator) is actionable, presses the left mouse button
+// at its center, interpolates steps mouseMoved events by (dx, dy) across durationMs, and releases at (x0+dx, y0+dy).
 func (p *Page) Drag(ctx context.Context, selector string, dx, dy float64, steps int, durationMs int) error {
 	p.markAction()
 	if selector == "" {
@@ -1280,26 +1290,9 @@ func (p *Page) Drag(ctx context.Context, selector string, dx, dy float64, steps 
 		durationMs = 5000
 	}
 
-	selJSON, _ := json.Marshal(selector)
-	expr := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
-		if (!el) return { ok: false, error: "element not found" };
-		el.scrollIntoView({ block: "center", inline: "center" });
-		const r = el.getBoundingClientRect();
-		if (r.width === 0 || r.height === 0) return { ok: false, error: "element has zero bounding box" };
-		return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-	})()`, string(selJSON))
-	var res struct {
-		OK    bool    `json:"ok"`
-		Error string  `json:"error"`
-		X     float64 `json:"x"`
-		Y     float64 `json:"y"`
-	}
-	if err := p.evalJSON(ctx, expr, &res); err != nil {
+	res, err := p.waitAndAct(ctx, "drag", selector, `return { ok: true, x: cx, y: cy };`)
+	if err != nil {
 		return err
-	}
-	if !res.OK {
-		return fmt.Errorf("drag %q: %s", selector, res.Error)
 	}
 
 	x0, y0 := res.X, res.Y
@@ -1353,10 +1346,13 @@ func (p *Page) Drag(ctx context.Context, selector string, dx, dy float64, steps 
 // SelectOption sets a <select> element's value (matching option value or text) and fires input + change.
 func (p *Page) SelectOption(ctx context.Context, selector, value string) error {
 	p.markAction()
-	selJSON, _ := json.Marshal(selector)
+	loc, err := ParseLocator(selector)
+	if err != nil {
+		return fmt.Errorf("select_option %q: %w", selector, err)
+	}
 	valJSON, _ := json.Marshal(value)
 	expr := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
+		const el = %s;
 		if (!el) return { ok: false, error: "element not found" };
 		if (el.tagName !== "SELECT") return { ok: false, error: "element is <" + el.tagName.toLowerCase() + ">, expected <select>" };
 		const target = %s;
@@ -1377,7 +1373,7 @@ func (p *Page) SelectOption(ctx context.Context, selector, value string) error {
 		el.dispatchEvent(new Event("input", { bubbles: true }));
 		el.dispatchEvent(new Event("change", { bubbles: true }));
 		return { ok: true };
-	})()`, string(selJSON), string(valJSON))
+	})()`, loc.ResolveJS(), string(valJSON))
 	var res struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
@@ -1391,7 +1387,7 @@ func (p *Page) SelectOption(ctx context.Context, selector, value string) error {
 	return nil
 }
 
-// WaitFor polls until selector and/or text reaches the requested state ("visible", "hidden", or "attached").
+// WaitFor polls until selector (CSS or semantic locator) and/or text reaches the requested state ("visible", "hidden", or "attached").
 func (p *Page) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
 	if opts.Selector == "" && opts.Text == "" {
 		return fmt.Errorf("wait_for: selector or text is required")
@@ -1410,11 +1406,22 @@ func (p *Page) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
 	timeout := time.Duration(timeoutMS) * time.Millisecond
 	deadline := time.Now().Add(timeout)
 
-	selJSON, _ := json.Marshal(opts.Selector)
+	selResolverJS := "null"
+	if opts.Selector != "" {
+		loc, err := ParseLocator(opts.Selector)
+		if err != nil {
+			return fmt.Errorf("wait_for %q: %w", opts.Selector, err)
+		}
+		selResolverJS = loc.ResolveJS()
+	}
+	hasSelJSON := "false"
+	if opts.Selector != "" {
+		hasSelJSON = "true"
+	}
 	txtJSON, _ := json.Marshal(opts.Text)
 	stateJSON, _ := json.Marshal(state)
 	expr := fmt.Sprintf(`(() => {
-		const sel = %s;
+		const hasSel = %s;
 		const txt = %s;
 		const state = %s;
 		const isVisible = (el) => {
@@ -1424,8 +1431,8 @@ func (p *Page) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
 			const r = el.getBoundingClientRect();
 			return r.width > 0 && r.height > 0;
 		};
-		if (sel) {
-			const el = document.querySelector(sel);
+		if (hasSel) {
+			const el = %s;
 			if (state === "attached") {
 				if (!el) return { done: false, reason: "element not attached" };
 				if (txt && !(el.textContent || "").includes(txt)) return { done: false, reason: "element text does not include target text" };
@@ -1447,7 +1454,7 @@ func (p *Page) WaitFor(ctx context.Context, opts driver.WaitForOptions) error {
 			return hasText ? { done: false, reason: "text is still present" } : { done: true };
 		}
 		return hasText ? { done: true } : { done: false, reason: "text not found" };
-	})()`, string(selJSON), string(txtJSON), string(stateJSON))
+	})()`, hasSelJSON, string(txtJSON), string(stateJSON), selResolverJS)
 
 	var lastReason string
 	polls := 0
@@ -1685,17 +1692,20 @@ func formatRecentResponsesLocked(done []netResponse, inFlight map[string]*netRes
 	return fmt.Sprintf("recent responses (%d shown of %d):\n%s", len(entries), total, strings.Join(entries, "\n"))
 }
 
-// AssertText verifies that the textContent of selector matches contains and/or equals.
+// AssertText verifies that the textContent of selector (CSS or semantic locator) matches contains and/or equals.
 func (p *Page) AssertText(ctx context.Context, selector, contains, equals string) error {
 	if selector == "" {
 		return fmt.Errorf("assert_text: selector is required")
 	}
-	selJSON, _ := json.Marshal(selector)
+	loc, err := ParseLocator(selector)
+	if err != nil {
+		return fmt.Errorf("assert_text %q: %w", selector, err)
+	}
 	expr := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
+		const el = %s;
 		if (!el) return { ok: false, error: "element not found" };
 		return { ok: true, text: el.textContent || "" };
-	})()`, string(selJSON))
+	})()`, loc.ResolveJS())
 	var res struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
