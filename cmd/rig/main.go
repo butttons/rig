@@ -31,7 +31,7 @@ import (
 	"github.com/butttons/rig/schemas"
 )
 
-const version = "0.9.0"
+const version = "0.9.1"
 
 func handleFlagErr(err error, fix string, next ...string) int {
 	if errors.Is(err, flag.ErrHelp) {
@@ -203,7 +203,7 @@ func cmdValidate(args []string) int {
 	}
 
 	var allErrs []config.ValidationError
-	if hasSplitBrainConfig() {
+	if !flagWasSet(fs, "config") && hasSplitBrainConfig() {
 		allErrs = append(allErrs, config.ValidationError{
 			File:    "rig.jsonc",
 			Pointer: "/",
@@ -311,7 +311,7 @@ func cmdDoctor(args []string) int {
 
 	checks = append(checks, check{Name: "binary", Status: "ok", Detail: fmt.Sprintf("rig %s (%s)", version, runtime.Version())})
 	checks = append(checks, check{Name: "schemas", Status: "ok", Detail: strings.Join(schemas.Names(), ", ")})
-	if hasSplitBrainConfig() {
+	if !flagWasSet(fs, "config") && hasSplitBrainConfig() {
 		checks = append(checks, check{Name: "split_brain", Status: "warn", Detail: "both ./rig.jsonc and ./rig/rig.jsonc exist; remove the duplicate to avoid drift"})
 	}
 

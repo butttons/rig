@@ -40,7 +40,7 @@ var (
 		"cdp.visit": true, "cdp.click": true, "cdp.fill": true,
 		"cdp.expect_visible": true, "cdp.check_invariants": true, "cdp.screenshot": true,
 		"cdp.press_key": true, "cdp.upload_file": true, "cdp.emulate_media": true,
-		"cdp.hover": true, "cdp.select_option": true, "cdp.wait_for": true,
+		"cdp.hover": true, "cdp.drag": true, "cdp.select_option": true, "cdp.wait_for": true,
 		"cdp.wait_for_response": true,
 		"cdp.assert_text": true, "cdp.assert_url": true, "cdp.eval": true,
 		"cdp.set_storage": true,
@@ -504,6 +504,16 @@ func ValidateFlow(file string, f *Flow, cfg *Config) []ValidationError {
 		case "cdp.click", "cdp.expect_visible", "cdp.hover", "mote.click", "mote.expect_visible", "ui.click", "ui.expect_visible":
 			if st.Selector == "" {
 				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: st.Kind + " requires selector", Hint: `set "selector": "#submit-btn"`})
+			}
+		case "cdp.drag":
+			if st.Selector == "" {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/selector", Message: "cdp.drag requires selector", Hint: `set "selector": "#slider-thumb"`})
+			}
+			if st.Steps < 0 || st.Steps > 60 {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/steps", Message: fmt.Sprintf("steps %d must be between 0 and 60", st.Steps), Hint: `set "steps": 10 (or omit for default 10)`})
+			}
+			if st.DurationMS < 0 || st.DurationMS > 5000 {
+				errs = append(errs, ValidationError{File: file, Pointer: ptr + "/duration_ms", Message: fmt.Sprintf("duration_ms %d must be between 0 and 5000", st.DurationMS), Hint: `set "duration_ms": 200 (or omit for default 200)`})
 			}
 		case "cdp.fill", "mote.fill", "ui.fill":
 			if st.Selector == "" {

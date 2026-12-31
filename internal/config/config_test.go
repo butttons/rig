@@ -294,3 +294,29 @@ func TestValidateWaitForResponse(t *testing.T) {
 		t.Fatalf("expected 5 validation errors, got %d: %v", len(errs), errs)
 	}
 }
+
+func TestValidateCDPDrag(t *testing.T) {
+	valid := &Flow{
+		ID: "cdp.drag.valid",
+		Steps: []StepSpec{
+			{Kind: "cdp.drag", Selector: "#slider", DX: 120, DY: 0, Steps: 12, DurationMS: 250},
+			{Kind: "cdp.drag", Selector: "#card", DX: -40, DY: 60},
+		},
+	}
+	if errs := ValidateFlow("drag-valid.flow.jsonc", valid, nil); len(errs) != 0 {
+		t.Fatalf("expected 0 errors for valid cdp.drag flow, got %v", errs)
+	}
+
+	invalid := &Flow{
+		ID: "cdp.drag.invalid",
+		Steps: []StepSpec{
+			{Kind: "cdp.drag"},
+			{Kind: "cdp.drag", Selector: "#slider", Steps: -1, DurationMS: 6000},
+			{Kind: "cdp.drag", Selector: "#slider", Steps: 61, DurationMS: -5},
+		},
+	}
+	errs := ValidateFlow("drag-invalid.flow.jsonc", invalid, nil)
+	if len(errs) != 5 {
+		t.Fatalf("expected 5 validation errors for invalid cdp.drag flow, got %d: %v", len(errs), errs)
+	}
+}

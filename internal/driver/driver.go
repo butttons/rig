@@ -141,6 +141,7 @@ type BrowserDriver interface {
 	UploadFile(ctx context.Context, selector string, files []string) error
 	EmulateMedia(ctx context.Context, opts MediaOptions) error
 	Hover(ctx context.Context, selector string) error
+	Drag(ctx context.Context, selector string, dx, dy float64, steps, durationMs int) error
 	SelectOption(ctx context.Context, selector, value string) error
 	WaitFor(ctx context.Context, opts WaitForOptions) error
 	WaitForResponse(ctx context.Context, opts WaitForResponseOptions) error

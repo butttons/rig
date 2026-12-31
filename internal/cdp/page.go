@@ -1262,6 +1262,94 @@ func (p *Page) Hover(ctx context.Context, selector string) error {
 	return nil
 }
 
+// Drag presses the left mouse button at the center of selector, interpolates
+// steps mouseMoved events by (dx, dy) across durationMs, and releases at (x0+dx, y0+dy).
+func (p *Page) Drag(ctx context.Context, selector string, dx, dy float64, steps int, durationMs int) error {
+	p.markAction()
+	if selector == "" {
+		return fmt.Errorf("drag: selector is required")
+	}
+	if steps <= 0 {
+		steps = 10
+	} else if steps > 60 {
+		steps = 60
+	}
+	if durationMs <= 0 {
+		durationMs = 200
+	} else if durationMs > 5000 {
+		durationMs = 5000
+	}
+
+	selJSON, _ := json.Marshal(selector)
+	expr := fmt.Sprintf(`(() => {
+		const el = document.querySelector(%s);
+		if (!el) return { ok: false, error: "element not found" };
+		el.scrollIntoView({ block: "center", inline: "center" });
+		const r = el.getBoundingClientRect();
+		if (r.width === 0 || r.height === 0) return { ok: false, error: "element has zero bounding box" };
+		return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+	})()`, string(selJSON))
+	var res struct {
+		OK    bool    `json:"ok"`
+		Error string  `json:"error"`
+		X     float64 `json:"x"`
+		Y     float64 `json:"y"`
+	}
+	if err := p.evalJSON(ctx, expr, &res); err != nil {
+		return err
+	}
+	if !res.OK {
+		return fmt.Errorf("drag %q: %s", selector, res.Error)
+	}
+
+	x0, y0 := res.X, res.Y
+	if err := p.browser.send(ctx, p.sessionID, "Input.dispatchMouseEvent", map[string]any{
+		"type":       "mousePressed",
+		"button":     "left",
+		"clickCount": 1,
+		"x":          x0,
+		"y":          y0,
+	}, nil); err != nil {
+		return fmt.Errorf("drag %q (mousePressed): %w", selector, err)
+	}
+
+	stepDelay := time.Duration(durationMs) * time.Millisecond / time.Duration(steps)
+	for i := 1; i <= steps; i++ {
+		if stepDelay > 0 {
+			timer := time.NewTimer(stepDelay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		}
+		frac := float64(i) / float64(steps)
+		xi := x0 + dx*frac
+		yi := y0 + dy*frac
+		if err := p.browser.send(ctx, p.sessionID, "Input.dispatchMouseEvent", map[string]any{
+			"type":    "mouseMoved",
+			"button":  "left",
+			"buttons": 1,
+			"x":       xi,
+			"y":       yi,
+		}, nil); err != nil {
+			return fmt.Errorf("drag %q (mouseMoved step %d/%d): %w", selector, i, steps, err)
+		}
+	}
+
+	if err := p.browser.send(ctx, p.sessionID, "Input.dispatchMouseEvent", map[string]any{
+		"type":       "mouseReleased",
+		"button":     "left",
+		"clickCount": 1,
+		"x":          x0 + dx,
+		"y":          y0 + dy,
+	}, nil); err != nil {
+		return fmt.Errorf("drag %q (mouseReleased): %w", selector, err)
+	}
+	return nil
+}
+
 // SelectOption sets a <select> element's value (matching option value or text) and fires input + change.
 func (p *Page) SelectOption(ctx context.Context, selector, value string) error {
 	p.markAction()

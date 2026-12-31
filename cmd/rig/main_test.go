@@ -120,3 +120,32 @@ func TestCLIHelpAndUnmatchedFilters(t *testing.T) {
 		t.Fatalf("expected non-zero exit when explicit --config does not exist")
 	}
 }
+
+func TestExplicitConfigBypassesSplitBrain(t *testing.T) {
+	tmp := t.TempDir()
+	subDir := filepath.Join(tmp, "rig")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir rig/: %v", err)
+	}
+	minimalCfg := `{"name":"split-test"}`
+	if err := os.WriteFile(filepath.Join(tmp, "rig.jsonc"), []byte(minimalCfg), 0o644); err != nil {
+		t.Fatalf("write ./rig.jsonc: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "rig.jsonc"), []byte(minimalCfg), 0o644); err != nil {
+		t.Fatalf("write ./rig/rig.jsonc: %v", err)
+	}
+
+	t.Chdir(tmp)
+
+	// Auto-discovery must still reject split-brain configs.
+	if code := runCLI([]string{"validate"}); code == 0 {
+		t.Fatalf("expected validate without --config to fail when both ./rig.jsonc and ./rig/rig.jsonc exist")
+	}
+	// Explicit --config must succeed cleanly.
+	if code := runCLI([]string{"validate", "--config", "rig/rig.jsonc"}); code != 0 {
+		t.Fatalf("expected validate --config rig/rig.jsonc to succeed, exited %d", code)
+	}
+	if code := runCLI([]string{"validate", "--config", "rig.jsonc"}); code != 0 {
+		t.Fatalf("expected validate --config rig.jsonc to succeed, exited %d", code)
+	}
+}

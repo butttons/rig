@@ -275,6 +275,9 @@ type StepSpec struct {
 	Direction      string            `json:"direction,omitempty"`
 	Amount         float64           `json:"amount,omitempty"`
 	DurationMS     int               `json:"duration_ms,omitempty"`
+	DX             float64           `json:"dx,omitempty"`
+	DY             float64           `json:"dy,omitempty"`
+	Steps          int               `json:"steps,omitempty"`
 	X1             *float64          `json:"x1,omitempty"`
 	Y1             *float64          `json:"y1,omitempty"`
 	X2             *float64          `json:"x2,omitempty"`

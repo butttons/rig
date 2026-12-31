@@ -135,6 +135,7 @@ Step Kinds:
   - cdp.upload_file    Set files on <input type="file"> (resolved relative to flow/config dir)
   - cdp.emulate_media  Emulate reduced_motion, color_scheme, and/or media (screen|print)
   - cdp.hover          Move mouse to element center via getBoundingClientRect()
+  - cdp.drag           Drag element center by (dx, dy) across interpolated steps & duration_ms
   - cdp.select_option  Select <select> option by value or text and fire input+change
   - cdp.wait_for       Poll until selector/text is visible, hidden, or attached
   - cdp.wait_for_response Wait for matching network response (buffered + in-flight) to finish
@@ -235,6 +236,7 @@ Browser Verbs (BrowserDriver):
   - cdp.upload_file    Attach local files to <input type="file">
   - cdp.emulate_media  Emulate reduced_motion, color_scheme, and/or screen|print media
   - cdp.hover          Dispatch mouseMoved to element center
+  - cdp.drag           Dispatch mousePressed, interpolated mouseMoved steps by (dx, dy), and mouseReleased
   - cdp.select_option  Choose <select> option by value or label text
   - cdp.wait_for       Poll selector/text until visible (default), hidden, or attached
   - cdp.wait_for_response Wait for matching Network.responseReceived + loadingFinished (url_pattern, optional method/status/allow_error_status/since/timeout_ms)

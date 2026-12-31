@@ -953,6 +953,13 @@ func execStep(ctx context.Context, cfg *config.Config, client *http.Client, loca
 		}
 		return bd.Hover(ctx, renderActorString(step.Selector, actorName, actor))
 
+	case "cdp.drag":
+		bd, err := requireBrowserDriver(ui, step.Kind)
+		if err != nil {
+			return err
+		}
+		return bd.Drag(ctx, renderActorString(step.Selector, actorName, actor), step.DX, step.DY, step.Steps, step.DurationMS)
+
 	case "cdp.select_option":
 		bd, err := requireBrowserDriver(ui, step.Kind)
 		if err != nil {
